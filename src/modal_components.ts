@@ -54,6 +54,14 @@ import type QuickPluginSwitcher from './main.ts';
 import slug from 'slug';
 import { translation } from './translate.ts';
 import { normalize } from 'path';
+import {
+	checkPluginUpdatesNative,
+	checkThemeUpdatesNative,
+	installMarketplacePluginsNative,
+	installMarketplaceThemesNative,
+	updatePluginsNative,
+	updateThemesNative
+} from './native_backend.ts';
 
 /** Shows the reset button only when mostSwitched filter is active and some plugins have been switched. */
 export const mostSwitchedResetButton = (
@@ -215,6 +223,122 @@ export const Check4UpdatesButton = (modal: QPSModal, el: HTMLSpanElement): void 
 			} else {
 				searchUpdates(modal);
 			}
+		});
+};
+
+export const NativeInstallButton = (modal: QPSModal, el: HTMLSpanElement): void => {
+	const { plugin } = modal;
+	new ButtonComponent(el)
+		.setIcon('package-plus')
+		.setCta()
+		.setClass('comm-button')
+		.setTooltip('Install marketplace plugins or themes')
+		.buttonEl.addEventListener('click', (evt: MouseEvent) => {
+			const menu = new Menu();
+			menu.addItem((item) =>
+				item
+					.setTitle('Install marketplace plugin(s)')
+					.setIcon('package-plus')
+					.onClick(async () => {
+						new Notice('Installing missing marketplace plugins...', 4000);
+						await installMarketplacePluginsNative(plugin);
+						await reOpenModal(modal);
+					})
+			);
+			menu.addItem((item) =>
+				item
+					.setTitle('Install marketplace theme(s)')
+					.setIcon('palette')
+					.onClick(async () => {
+						new Notice('Installing marketplace themes...', 4000);
+						await installMarketplaceThemesNative(plugin);
+					})
+			);
+			menu.showAtMouseEvent(evt);
+		});
+};
+
+export const NativeUpdateButton = (modal: QPSModal, el: HTMLSpanElement): void => {
+	const { plugin } = modal;
+	new ButtonComponent(el)
+		.setIcon('rocket')
+		.setCta()
+		.setClass('update-button')
+		.setTooltip('Update plugins or themes')
+		.buttonEl.addEventListener('click', (evt: MouseEvent) => {
+			const menu = new Menu();
+			menu.addItem((item) =>
+				item
+					.setTitle('Update plugin(s)')
+					.setIcon('rocket')
+					.onClick(async () => {
+						new Notice('Checking plugin updates...', 3000);
+						const result = await checkPluginUpdatesNative(plugin);
+						if (!result) return;
+						const ids = result.updates.map((update) => update.id);
+						if (!ids.length) {
+							new Notice('All plugins are up to date', 3500);
+							return;
+						}
+						const confirmMenu = new Menu();
+						confirmMenu.addItem((confirmItem) =>
+							confirmItem
+								.setTitle(`Update ${ids.length} plugin(s)`)
+								.setIcon('book-copy')
+								.onClick(async () => {
+									new Notice(`Updating ${ids.length} plugin(s)...`, 3000);
+									await updatePluginsNative(plugin, ids);
+									await reOpenModal(modal);
+								})
+						);
+						confirmMenu.addItem((confirmItem) =>
+							confirmItem
+								.setTitle('Search for updates again')
+								.setIcon('rocket')
+								.onClick(async () => {
+									new Notice('Checking plugin updates...', 3000);
+									await checkPluginUpdatesNative(plugin);
+								})
+						);
+						confirmMenu.showAtMouseEvent(evt);
+					})
+			);
+			menu.addItem((item) =>
+				item
+					.setTitle('Update theme(s)')
+					.setIcon('palette')
+					.onClick(async () => {
+						new Notice('Checking theme updates...', 3000);
+						const result = await checkThemeUpdatesNative(plugin);
+						if (!result) return;
+						const themes = result.updates.map((update) => update.name);
+						if (!themes.length) {
+							new Notice('All themes are up to date', 3500);
+							return;
+						}
+						const confirmMenu = new Menu();
+						confirmMenu.addItem((confirmItem) =>
+							confirmItem
+								.setTitle(`Update ${themes.length} theme(s)`)
+								.setIcon('palette')
+								.onClick(async () => {
+									new Notice(`Updating ${themes.length} theme(s)...`, 3000);
+									await updateThemesNative(plugin, themes);
+								})
+						);
+						confirmMenu.addItem((confirmItem) =>
+							confirmItem
+								.setTitle('Search for updates again')
+								.setIcon('rocket')
+								.onClick(async () => {
+									new Notice('Checking theme updates...', 3000);
+									await checkThemeUpdatesNative(plugin);
+								})
+						);
+						confirmMenu.showAtMouseEvent(evt);
+					})
+			);
+			menu.showAtMouseEvent(evt);
 		});
 };
 
@@ -697,7 +821,8 @@ export const searchDivButtons = (modal: QPSModal, contentEl: HTMLElement): void 
 		(el) => {
 			powerButton(modal, el);
 			commButton(modal, el);
-			Check4UpdatesButton(modal, el);
+			NativeInstallButton(modal, el);
+			NativeUpdateButton(modal, el);
 		}
 	);
 };

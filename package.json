@@ -6,7 +6,9 @@
   "scripts": {
     "start": "yarn install && yarn dev",
     "dev": "tsx scripts/esbuild.config.ts",
-    "build": "tsc -noEmit -skipLibCheck && tsx scripts/esbuild.config.ts production",
+    "build": "npm run build:backend && tsc -noEmit -skipLibCheck && tsx scripts/esbuild.config.ts production",
+    "build:backend": "tsx scripts/build-backend.ts",
+    "verify:native-batch": "tsx scripts/native-batch-verify.ts",
     "real": "tsx scripts/esbuild.config.ts production real",
     "acp": "tsx scripts/acp.ts",
     "bacp": "tsx scripts/acp.ts -b",

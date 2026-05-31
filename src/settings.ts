@@ -47,6 +47,22 @@ export class QPSSettingTab extends PluginSettingTab {
 					});
 			});
 
+		new Setting(containerEl)
+			.setName('GitHub token')
+			.setDesc(
+				'Optional. Used by native install/update for GitHub downloads and higher API limits.'
+			)
+			.addText((component) => {
+				component
+					.setPlaceholder('ghp_...')
+					.setValue(this.plugin.settings.githubToken)
+					.onChange(async (value) => {
+						this.plugin.settings.githubToken = value.trim();
+						await this.plugin.saveSettings();
+					});
+				component.inputEl.type = 'password';
+			});
+
 		const fragment = new DocumentFragment();
 		fragment.createDiv({}, (div) => {
 			div.innerHTML = `

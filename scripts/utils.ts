@@ -1,4 +1,4 @@
-import { access, mkdir, copyFile, rm } from 'fs/promises';
+import { access, mkdir, copyFile, cp, rm } from 'fs/promises';
 import path from 'path';
 import * as readline from 'readline';
 import { execSync } from 'child_process';
@@ -76,6 +76,8 @@ export async function copyFilesToTargetDir(buildPath: string): Promise<void> {
 	const manifestDest = path.join(buildPath, 'manifest.json');
 	const cssDest = path.join(buildPath, 'styles.css');
 	const folderToRemove = path.join(buildPath, '_.._');
+	const backendSrc = path.join(pluginDir, 'backend');
+	const backendDest = path.join(buildPath, 'backend');
 
 	try {
 		await mkdir(buildPath, { recursive: true });
@@ -117,6 +119,16 @@ export async function copyFilesToTargetDir(buildPath: string): Promise<void> {
 	} catch (error: unknown) {
 		console.error(
 			`Error copying CSS: ${error instanceof Error ? error.message : String(error)}`
+		);
+	}
+
+	try {
+		if (await isValidPath(backendSrc)) {
+			await cp(backendSrc, backendDest, { recursive: true });
+		}
+	} catch (error: unknown) {
+		console.error(
+			`Error copying backend: ${error instanceof Error ? error.message : String(error)}`
 		);
 	}
 }

@@ -25,6 +25,14 @@ data.json
 # scss result
 main.css
 
+# Native backend build output
+backend/
+native/**/target/
+
+# Local verification and private credentials
+.tmp/
+github_key.txt
+
 # VSCode - keep settings.json for yarn protection
 .vscode/*
 !.vscode/settings.json

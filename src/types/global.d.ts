@@ -110,6 +110,7 @@ declare global {
 		invertFiltersComm: boolean;
 		commPluginsNotesFolder: string;
 		keepDropDownValues: boolean;
+		githubToken: string;
 	}
 
 	interface TranslatorApi {
