@@ -63,6 +63,26 @@ export class QPSSettingTab extends PluginSettingTab {
 				component.inputEl.type = 'password';
 			});
 
+		new Setting(containerEl)
+			.setName('Native batch concurrency')
+			.setDesc('Number of plugins or themes downloaded at the same time.')
+			.addText((component) => {
+				component
+					.setPlaceholder('6')
+					.setValue(String(this.plugin.settings.nativeBatchConcurrency ?? 6))
+					.onChange(async (value) => {
+						const parsed = Number.parseInt(value, 10);
+						this.plugin.settings.nativeBatchConcurrency = Number.isFinite(parsed)
+							? Math.min(Math.max(parsed, 1), 16)
+							: 6;
+						await this.plugin.saveSettings();
+					});
+				component.inputEl.type = 'number';
+				component.inputEl.min = '1';
+				component.inputEl.max = '16';
+				component.inputEl.step = '1';
+			});
+
 		const fragment = new DocumentFragment();
 		fragment.createDiv({}, (div) => {
 			div.innerHTML = `

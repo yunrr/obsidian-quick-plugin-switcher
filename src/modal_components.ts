@@ -275,9 +275,21 @@ export const NativeUpdateButton = (modal: QPSModal, el: HTMLSpanElement): void =
 						new Notice('Checking plugin updates...', 3000);
 						const result = await checkPluginUpdatesNative(plugin);
 						if (!result) return;
+						if (!result.ok && result.errors.length) {
+							new Notice(
+								`Plugin update check finished with ${result.errors.length} error(s)`,
+								6000
+							);
+							console.warn('Native plugin update check errors', result.errors);
+						}
 						const ids = result.updates.map((update) => update.id);
 						if (!ids.length) {
-							new Notice('All plugins are up to date', 3500);
+							new Notice(
+								result.errors.length
+									? 'No plugin updates found from successful checks'
+									: 'All plugins are up to date',
+								3500
+							);
 							return;
 						}
 						const confirmMenu = new Menu();
@@ -311,9 +323,21 @@ export const NativeUpdateButton = (modal: QPSModal, el: HTMLSpanElement): void =
 						new Notice('Checking theme updates...', 3000);
 						const result = await checkThemeUpdatesNative(plugin);
 						if (!result) return;
+						if (!result.ok && result.errors.length) {
+							new Notice(
+								`Theme update check finished with ${result.errors.length} error(s)`,
+								6000
+							);
+							console.warn('Native theme update check errors', result.errors);
+						}
 						const themes = result.updates.map((update) => update.name);
 						if (!themes.length) {
-							new Notice('All themes are up to date', 3500);
+							new Notice(
+								result.errors.length
+									? 'No theme updates found from successful checks'
+									: 'All themes are up to date',
+								3500
+							);
 							return;
 						}
 						const confirmMenu = new Menu();

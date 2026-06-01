@@ -68,5 +68,6 @@ export const DEFAULT_SETTINGS: QPSSettings = {
 	invertFiltersComm: false,
 	commPluginsNotesFolder: '',
 	keepDropDownValues: true,
-	githubToken: ''
+	githubToken: '',
+	nativeBatchConcurrency: 6
 };

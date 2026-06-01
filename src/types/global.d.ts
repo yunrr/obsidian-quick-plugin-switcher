@@ -111,6 +111,7 @@ declare global {
 		commPluginsNotesFolder: string;
 		keepDropDownValues: boolean;
 		githubToken: string;
+		nativeBatchConcurrency: number;
 	}
 
 	interface TranslatorApi {

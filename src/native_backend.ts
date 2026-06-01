@@ -96,24 +96,32 @@ interface NodeFs {
 	existsSync(path: string): boolean;
 }
 
-interface ChildProcessResult {
-	status: number | null;
-	stdout: Buffer;
-	stderr: Buffer;
-	error?: Error;
-}
-
 interface NodeChildProcess {
-	spawnSync(
+	spawn(
 		command: string,
 		args: string[],
 		options: {
-			input: string;
-			encoding?: 'buffer';
-			maxBuffer: number;
 			windowsHide: boolean;
+			stdio: ['pipe', 'pipe', 'pipe'];
 		}
-	): ChildProcessResult;
+	): NativeChildProcess;
+}
+
+interface NativeReadable {
+	on(event: 'data', listener: (chunk: Buffer) => void): void;
+}
+
+interface NativeWritable {
+	write(chunk: string): void;
+	end(): void;
+}
+
+interface NativeChildProcess {
+	stdin: NativeWritable;
+	stdout: NativeReadable;
+	stderr: NativeReadable;
+	on(event: 'error', listener: (error: Error) => void): void;
+	on(event: 'close', listener: (code: number | null) => void): void;
 }
 
 interface NodeRequire {
@@ -138,7 +146,9 @@ interface CustomCssWithLoadThemes {
 	loadThemes?: () => Promise<void>;
 }
 
-const NATIVE_BATCH_CONCURRENCY = 6;
+const DEFAULT_NATIVE_BATCH_CONCURRENCY = 6;
+const MIN_NATIVE_BATCH_CONCURRENCY = 1;
+const MAX_NATIVE_BATCH_CONCURRENCY = 16;
 const COMMUNITY_THEMES_URL =
 	'https://raw.githubusercontent.com/obsidianmd/obsidian-releases/master/community-css-themes.json';
 
@@ -180,6 +190,15 @@ function basePathPayload(plugin: QuickPluginSwitcher): Pick<
 		themesDir: getThemesDir(plugin),
 		githubToken: plugin.settings.githubToken?.trim() || undefined
 	};
+}
+
+function nativeBatchConcurrency(plugin: QuickPluginSwitcher): number {
+	const value = plugin.settings.nativeBatchConcurrency;
+	if (!Number.isFinite(value)) return DEFAULT_NATIVE_BATCH_CONCURRENCY;
+	return Math.min(
+		Math.max(Math.trunc(value), MIN_NATIVE_BATCH_CONCURRENCY),
+		MAX_NATIVE_BATCH_CONCURRENCY
+	);
 }
 
 function getBackendExecutable(plugin: QuickPluginSwitcher): string | null {
@@ -240,17 +259,48 @@ function parseProgressLine(line: string): NativeProgressEvent | null {
 	}
 }
 
+function progressPrefix(event: NativeProgressEvent): string {
+	return event.current ? `${event.current}/${event.total} ` : '';
+}
+
+function versionSuffix(event: NativeProgressEvent): string {
+	return event.version ? ` version ${event.version}` : '';
+}
+
+function nativeSubject(event: NativeProgressEvent): string {
+	return `${event.kind} ${event.name}`;
+}
+
 function showProgressNotice(event: NativeProgressEvent): void {
-	if (event.event === 'start' && event.current) {
-		new Notice(`${event.operation} ${event.kind} ${event.current}/${event.total}: ${event.name}`, 2500);
+	const prefix = progressPrefix(event);
+	const subject = nativeSubject(event);
+	if (event.event === 'start') {
+		const verb =
+			event.operation === 'check'
+				? 'Checking'
+				: event.operation === 'install'
+					? 'Installing'
+					: 'Updating';
+		new Notice(`${prefix}${verb} ${subject}`, 2500);
 		return;
 	}
-	if (event.event === 'success' && event.current) {
-		new Notice(`${event.kind} ${event.current}/${event.total}: ${event.name}`, 2000);
+	if (event.event === 'success') {
+		if (event.operation === 'check') {
+			new Notice(`${prefix}Update found for ${subject}${versionSuffix(event)}`, 3500);
+			return;
+		}
+		const verb = event.operation === 'install' ? 'installed' : 'updated';
+		new Notice(`${prefix}${event.name} ${verb}${versionSuffix(event)}`, 3000);
+		return;
+	}
+	if (event.event === 'skipped') {
+		const reason = event.error ? `: ${event.error}` : '';
+		new Notice(`${prefix}Skipped ${subject}${versionSuffix(event)}${reason}`, 3000);
 		return;
 	}
 	if (event.event === 'error') {
-		new Notice(`Failed ${event.kind}: ${event.name}`, 5000);
+		const reason = event.error ? `: ${event.error}` : '';
+		new Notice(`${prefix}Failed to ${event.operation} ${subject}${reason}`, 6000);
 	}
 }
 
@@ -277,40 +327,67 @@ async function runNativeBackend<T>(
 	}
 
 	const childProcess = nodeRequire('child_process') as NodeChildProcess;
-	const result = childProcess.spawnSync(executable, [command], {
-		input: JSON.stringify(payload),
-		encoding: 'buffer',
-		maxBuffer: 128 * 1024 * 1024,
-		windowsHide: true
+	return await new Promise<T | null>((resolve) => {
+		const child = childProcess.spawn(executable, [command], {
+			windowsHide: true,
+			stdio: ['pipe', 'pipe', 'pipe']
+		});
+		let stdout = '';
+		let stderr = '';
+		let stderrRemainder = '';
+		let settled = false;
+
+		const settle = (value: T | null): void => {
+			if (settled) return;
+			settled = true;
+			resolve(value);
+		};
+
+		child.stdout.on('data', (chunk) => {
+			stdout += chunk.toString('utf8');
+		});
+		child.stderr.on('data', (chunk) => {
+			const text = chunk.toString('utf8');
+			stderr += text;
+			const lines = `${stderrRemainder}${text}`.split(/\r?\n/);
+			stderrRemainder = lines.pop() ?? '';
+			for (const line of lines) {
+				const event = parseProgressLine(line);
+				if (event) showProgressNotice(event);
+			}
+		});
+		child.on('error', (error) => {
+			new Notice(`Native backend failed: ${error.message}`, 7000);
+			settle(null);
+		});
+		child.on('close', (code) => {
+			if (stderrRemainder) {
+				const event = parseProgressLine(stderrRemainder);
+				if (event) showProgressNotice(event);
+			}
+			if (code !== 0) {
+				const message = stderr.trim() || `exit code ${code}`;
+				new Notice(`Native backend failed: ${message}`, 7000);
+				console.error('Native backend failed', message);
+				settle(null);
+				return;
+			}
+			const output = stdout.trim();
+			if (!output) {
+				settle(null);
+				return;
+			}
+			try {
+				settle(JSON.parse(output) as T);
+			} catch (error) {
+				console.error('Failed to parse native backend JSON:', output, error);
+				new Notice('Native backend returned invalid JSON', 7000);
+				settle(null);
+			}
+		});
+		child.stdin.write(JSON.stringify(payload));
+		child.stdin.end();
 	});
-
-	const stderr = result.stderr.toString('utf8');
-	for (const line of stderr.split(/\r?\n/)) {
-		const event = parseProgressLine(line);
-		if (event) showProgressNotice(event);
-	}
-
-	if (result.error) {
-		new Notice(`Native backend failed: ${result.error.message}`, 7000);
-		return null;
-	}
-
-	if (result.status !== 0) {
-		const message = stderr.trim() || `exit code ${result.status}`;
-		new Notice(`Native backend failed: ${message}`, 7000);
-		console.error('Native backend failed', message);
-		return null;
-	}
-
-	const stdout = result.stdout.toString('utf8').trim();
-	if (!stdout) return null;
-	try {
-		return JSON.parse(stdout) as T;
-	} catch (error) {
-		console.error('Failed to parse native backend JSON:', stdout, error);
-		new Notice('Native backend returned invalid JSON', 7000);
-		return null;
-	}
 }
 
 function showInstallResult(result: NativeInstallResponse, kind: 'plugin' | 'theme'): void {
@@ -361,7 +438,7 @@ export async function checkPluginUpdatesNative(
 		{
 			...basePathPayload(plugin),
 			selfPluginId: plugin.manifest.id,
-			maxConcurrency: NATIVE_BATCH_CONCURRENCY,
+			maxConcurrency: nativeBatchConcurrency(plugin),
 			pluginRegistry: pluginRegistryPayload(plugin)
 		}
 	);
@@ -376,7 +453,7 @@ export async function updatePluginsNative(
 		...basePathPayload(plugin),
 		ids,
 		selfPluginId: plugin.manifest.id,
-		maxConcurrency: NATIVE_BATCH_CONCURRENCY,
+		maxConcurrency: nativeBatchConcurrency(plugin),
 		pluginRegistry: pluginRegistryPayload(plugin)
 	});
 	if (!result) return null;
@@ -398,7 +475,7 @@ export async function installMarketplacePluginsNative(
 		...basePathPayload(plugin),
 		ids,
 		selfPluginId: plugin.manifest.id,
-		maxConcurrency: NATIVE_BATCH_CONCURRENCY,
+		maxConcurrency: nativeBatchConcurrency(plugin),
 		pluginRegistry: pluginRegistryPayload(plugin)
 	});
 	if (!result) return null;
@@ -415,7 +492,7 @@ export async function checkThemeUpdatesNative(
 		'check-theme-updates',
 		{
 			...basePathPayload(plugin),
-			maxConcurrency: NATIVE_BATCH_CONCURRENCY,
+			maxConcurrency: nativeBatchConcurrency(plugin),
 			themeRegistry: await themeRegistryPayload()
 		}
 	);
@@ -428,7 +505,7 @@ export async function updateThemesNative(
 	const result = await runNativeBackend<NativeInstallResponse>(plugin, 'update-themes', {
 		...basePathPayload(plugin),
 		themes,
-		maxConcurrency: NATIVE_BATCH_CONCURRENCY,
+		maxConcurrency: nativeBatchConcurrency(plugin),
 		themeRegistry: await themeRegistryPayload()
 	});
 	if (!result) return null;
@@ -445,7 +522,7 @@ export async function installMarketplaceThemesNative(
 	const result = await runNativeBackend<NativeInstallResponse>(plugin, 'install-themes', {
 		...basePathPayload(plugin),
 		themes,
-		maxConcurrency: NATIVE_BATCH_CONCURRENCY,
+		maxConcurrency: nativeBatchConcurrency(plugin),
 		themeRegistry: await themeRegistryPayload()
 	});
 	if (!result) return null;

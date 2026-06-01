@@ -195,7 +195,9 @@ async fn main() -> Result<()> {
 
     match command.as_str() {
         "check-plugin-updates" => print_json(&check_plugin_updates(&client, &payload).await?)?,
-        "install-plugins" => print_json(&install_or_update_plugins(&client, &payload, false).await?)?,
+        "install-plugins" => {
+            print_json(&install_or_update_plugins(&client, &payload, false).await?)?
+        }
         "update-plugins" => print_json(&install_or_update_plugins(&client, &payload, true).await?)?,
         "check-theme-updates" => print_json(&check_theme_updates(&client, &payload).await?)?,
         "install-themes" => print_json(&install_or_update_themes(&client, &payload, false).await?)?,
@@ -215,8 +217,14 @@ async fn read_payload() -> Result<CommandPayload> {
 
 fn github_headers() -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_static("quick-plugin-switcher"));
-    headers.insert(ACCEPT, HeaderValue::from_static("application/vnd.github+json"));
+    headers.insert(
+        USER_AGENT,
+        HeaderValue::from_static("quick-plugin-switcher"),
+    );
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/vnd.github+json"),
+    );
     Ok(headers)
 }
 
@@ -305,7 +313,8 @@ fn github_get(client: &Client, url: &str) -> reqwest::RequestBuilder {
 }
 
 fn is_github_auth_url(url: &str) -> bool {
-    url.starts_with("https://api.github.com/") || url.starts_with("https://raw.githubusercontent.com/")
+    url.starts_with("https://api.github.com/")
+        || url.starts_with("https://raw.githubusercontent.com/")
 }
 
 async fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>> {
@@ -433,12 +442,12 @@ async fn fetch_plugin_package(client: &Client, repo: &str) -> Result<PluginPacka
     let styles_url = release_asset_url(repo, "styles.css");
     let manifest_bytes = fetch_bytes(client, &manifest_url)
         .await
-        .context("latest release has no manifest.json")?;
+        .with_context(|| format!("failed to download latest release manifest.json from {repo}"))?;
     let manifest = serde_json::from_slice::<Manifest>(&manifest_bytes)
         .context("release manifest.json is not valid JSON")?;
     let main_js = fetch_bytes(client, &main_url)
         .await
-        .context("latest release has no main.js")?;
+        .with_context(|| format!("failed to download latest release main.js from {repo}"))?;
     let styles_css = fetch_bytes(client, &styles_url).await.ok();
     Ok(PluginPackage {
         manifest_bytes,
@@ -633,9 +642,35 @@ async fn install_or_update_plugins(
             let completed = &completed;
             async move {
                 let Some(entry) = get_plugin_entry(&registry, &id).cloned() else {
+                    let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    print_progress(progress_event(
+                        "error",
+                        operation,
+                        "plugin",
+                        id.clone(),
+                        Some(id.clone()),
+                        "",
+                        None,
+                        Some(current),
+                        total,
+                        Some("not found in community plugin registry".to_string()),
+                    ));
                     return Err(format!("{id}: not found in community plugin registry"));
                 };
                 if !update_only && installed.contains_key(&entry.id.to_lowercase()) {
+                    let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    print_progress(progress_event(
+                        "skipped",
+                        operation,
+                        "plugin",
+                        entry.name.clone(),
+                        Some(entry.id.clone()),
+                        entry.repo.clone(),
+                        installed.get(&entry.id.to_lowercase()).cloned(),
+                        Some(current),
+                        total,
+                        Some("already installed".to_string()),
+                    ));
                     return Ok(OperationOutcome::Skipped(InstallEntry {
                         id: Some(entry.id),
                         name: entry.name,
@@ -655,13 +690,42 @@ async fn install_or_update_plugins(
                     total,
                     None,
                 ));
-                let package = fetch_plugin_package(client, &entry.repo)
-                    .await
-                    .map_err(|error| format!("{}: {error}", entry.name))?;
+                let package = match fetch_plugin_package(client, &entry.repo).await {
+                    Ok(package) => package,
+                    Err(error) => {
+                        let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        print_progress(progress_event(
+                            "error",
+                            operation,
+                            "plugin",
+                            entry.name.clone(),
+                            Some(entry.id.clone()),
+                            entry.repo.clone(),
+                            None,
+                            Some(current),
+                            total,
+                            Some(error.to_string()),
+                        ));
+                        return Err(format!("{}: {error}", entry.name));
+                    }
+                };
                 if update_only {
                     if let Some(current_version) = installed.get(&entry.id.to_lowercase()) {
                         let latest_version = package.manifest.version.as_deref().unwrap_or("");
                         if !is_newer(latest_version, current_version) {
+                            let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                            print_progress(progress_event(
+                                "skipped",
+                                operation,
+                                "plugin",
+                                entry.name.clone(),
+                                Some(entry.id.clone()),
+                                entry.repo.clone(),
+                                Some(latest_version.to_string()),
+                                Some(current),
+                                total,
+                                Some("already latest version".to_string()),
+                            ));
                             return Ok(OperationOutcome::Skipped(InstallEntry {
                                 id: Some(entry.id),
                                 name: entry.name,
@@ -671,9 +735,26 @@ async fn install_or_update_plugins(
                         }
                     }
                 }
-                let install_entry = install_plugin_package(&plugin_root, &entry, package)
-                    .await
-                    .map_err(|error| format!("{}: {error}", entry.name))?;
+                let install_entry =
+                    match install_plugin_package(&plugin_root, &entry, package).await {
+                        Ok(install_entry) => install_entry,
+                        Err(error) => {
+                            let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                            print_progress(progress_event(
+                                "error",
+                                operation,
+                                "plugin",
+                                entry.name.clone(),
+                                Some(entry.id.clone()),
+                                entry.repo.clone(),
+                                None,
+                                Some(current),
+                                total,
+                                Some(error.to_string()),
+                            ));
+                            return Err(format!("{}: {error}", entry.name));
+                        }
+                    };
                 let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
                 print_progress(progress_event(
                     "success",
@@ -810,10 +891,36 @@ async fn install_or_update_themes(
             let completed = &completed;
             async move {
                 let Some(entry) = get_theme_entry(&registry, &theme).cloned() else {
+                    let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    print_progress(progress_event(
+                        "error",
+                        operation,
+                        "theme",
+                        theme.clone(),
+                        None,
+                        "",
+                        None,
+                        Some(current),
+                        total,
+                        Some("not found in community theme registry".to_string()),
+                    ));
                     return Err(format!("{theme}: not found in community theme registry"));
                 };
                 let installed_version = installed.get(&entry.name.to_lowercase()).cloned();
                 if !update_only && installed_version.is_some() {
+                    let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    print_progress(progress_event(
+                        "skipped",
+                        operation,
+                        "theme",
+                        entry.name.clone(),
+                        None,
+                        entry.repo.clone(),
+                        installed_version.clone(),
+                        Some(current),
+                        total,
+                        Some("already installed".to_string()),
+                    ));
                     return Ok(OperationOutcome::Skipped(InstallEntry {
                         id: None,
                         name: entry.name,
@@ -833,14 +940,44 @@ async fn install_or_update_themes(
                     total,
                     None,
                 ));
-                let package = fetch_theme_package(client, &entry.repo)
-                    .await
-                    .map_err(|error| format!("{}: {error}", entry.name))?;
+                let package = match fetch_theme_package(client, &entry.repo).await {
+                    Ok(package) => package,
+                    Err(error) => {
+                        let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        print_progress(progress_event(
+                            "error",
+                            operation,
+                            "theme",
+                            entry.name.clone(),
+                            None,
+                            entry.repo.clone(),
+                            None,
+                            Some(current),
+                            total,
+                            Some(error.to_string()),
+                        ));
+                        return Err(format!("{}: {error}", entry.name));
+                    }
+                };
                 if update_only {
-                    if let (Some(current), Some(latest)) =
-                        (installed_version.as_deref(), theme_package_version(&package))
-                    {
+                    if let (Some(current), Some(latest)) = (
+                        installed_version.as_deref(),
+                        theme_package_version(&package),
+                    ) {
                         if !is_newer(&latest, current) {
+                            let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                            print_progress(progress_event(
+                                "skipped",
+                                operation,
+                                "theme",
+                                entry.name.clone(),
+                                None,
+                                entry.repo.clone(),
+                                Some(latest.clone()),
+                                Some(current),
+                                total,
+                                Some("already latest version".to_string()),
+                            ));
                             return Ok(OperationOutcome::Skipped(InstallEntry {
                                 id: None,
                                 name: entry.name,
@@ -850,9 +987,26 @@ async fn install_or_update_themes(
                         }
                     }
                 }
-                let install_entry = install_theme_package(&theme_root, &entry, package)
-                    .await
-                    .map_err(|error| format!("{}: {error}", entry.name))?;
+                let install_entry = match install_theme_package(&theme_root, &entry, package).await
+                {
+                    Ok(install_entry) => install_entry,
+                    Err(error) => {
+                        let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        print_progress(progress_event(
+                            "error",
+                            operation,
+                            "theme",
+                            entry.name.clone(),
+                            None,
+                            entry.repo.clone(),
+                            None,
+                            Some(current),
+                            total,
+                            Some(error.to_string()),
+                        ));
+                        return Err(format!("{}: {error}", entry.name));
+                    }
+                };
                 let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
                 print_progress(progress_event(
                     "success",
@@ -887,7 +1041,9 @@ enum OperationOutcome {
     Skipped(InstallEntry),
 }
 
-fn install_response_from_results(results: Vec<Result<OperationOutcome, String>>) -> InstallResponse {
+fn install_response_from_results(
+    results: Vec<Result<OperationOutcome, String>>,
+) -> InstallResponse {
     let mut installed = Vec::new();
     let mut updated = Vec::new();
     let mut skipped = Vec::new();
