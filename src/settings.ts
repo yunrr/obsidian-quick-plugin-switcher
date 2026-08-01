@@ -47,6 +47,8 @@ export class QPSSettingTab extends PluginSettingTab {
 					});
 			});
 
+		this.addIgnoredUpdatesList();
+
 		const fragment = new DocumentFragment();
 		fragment.createDiv({}, (div) => {
 			div.innerHTML = `
@@ -67,6 +69,43 @@ export class QPSSettingTab extends PluginSettingTab {
 					this.plugin.settings.commPluginsNotesFolder = component.getValue();
 					await this.plugin.saveSettings();
 				};
+			});
+	}
+
+	private addIgnoredUpdatesList(): void {
+		const { ignoredUpdates, installed } = this.plugin.settings;
+
+		new Setting(this.containerEl)
+			.setName(`Ignored plugin updates (${ignoredUpdates.length})`)
+			.setHeading();
+
+		if (!ignoredUpdates.length) {
+			new Setting(this.containerEl).setDesc('No plugins are ignored.');
+			return;
+		}
+
+		const displayName = (entry: IgnoredUpdatePlugin): string =>
+			installed[entry.id]?.name ?? entry.name;
+
+		[...ignoredUpdates]
+			.sort((a, b) => displayName(a).localeCompare(displayName(b)))
+			.forEach((entry) => {
+				new Setting(this.containerEl)
+					.setName(displayName(entry))
+					.setDesc(entry.id)
+					.addExtraButton((button) =>
+						button
+							.setIcon('trash-2')
+							.setTooltip('Remove from ignored updates')
+							.onClick(async () => {
+								this.plugin.settings.ignoredUpdates =
+									this.plugin.settings.ignoredUpdates.filter(
+										(plugin) => plugin.id !== entry.id
+									);
+								await this.plugin.saveSettings();
+								this.display();
+							})
+					);
 			});
 	}
 

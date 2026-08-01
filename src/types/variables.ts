@@ -48,6 +48,7 @@ export const DEFAULT_SETTINGS: QPSSettings = {
 	lastFetchExe: 0,
 	savedVersion: '0.0.0',
 	installed: {},
+	ignoredUpdates: [],
 	wasEnabled: [],
 	sortBy: 'Downloads',
 	filters: 'All',

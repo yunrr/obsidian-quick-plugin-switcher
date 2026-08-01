@@ -42,6 +42,11 @@ declare global {
 		groupIndices: number[];
 	}
 
+	interface IgnoredUpdatePlugin {
+		id: string;
+		name: string;
+	}
+
 	interface PluginInstalled extends PluginManifest {
 		enabled: boolean;
 		switched: number;
@@ -82,6 +87,7 @@ declare global {
 		lastFetchExe: number;
 		savedVersion: string;
 		installed: Record<string, PluginInstalled>;
+		ignoredUpdates: IgnoredUpdatePlugin[];
 		wasEnabled: string[];
 		sortBy: keyof typeof SortBy;
 		filters: keyof typeof Filters;

@@ -16,6 +16,9 @@ main.js
 # Exclude sourcemaps
 *.map
 
+# Local AI project context
+.context/
+
 # obsidian
 data.json
 

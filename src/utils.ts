@@ -18,6 +18,13 @@ export function removeItem<T>(arr: Array<T>, value: T): Array<T> {
 	return arr;
 }
 
+export function isUpdateIgnored(
+	ignoredUpdates: readonly IgnoredUpdatePlugin[],
+	pluginId: string
+): boolean {
+	return ignoredUpdates.some((plugin) => plugin.id === pluginId);
+}
+
 export function formatNumber(num: number, precision = 3): string {
 	const map = [
 		{ suffix: 'T', threshold: 1e12 },

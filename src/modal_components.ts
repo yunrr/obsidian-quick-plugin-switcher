@@ -26,7 +26,12 @@ import {
 	focusSearchInput,
 	delayedReEnable
 } from './modal_utils.ts';
-import { getSelectedContent, hasKeyStartingWith, isEnabled } from './utils.ts';
+import {
+	getSelectedContent,
+	hasKeyStartingWith,
+	isEnabled,
+	isUpdateIgnored
+} from './utils.ts';
 import {
 	CPModal,
 	getManifest,
@@ -174,9 +179,10 @@ export const getFilters = (modal: CPModal, contentEl: HTMLElement): void => {
 export const Check4UpdatesButton = (modal: QPSModal, el: HTMLSpanElement): void => {
 	const { plugin } = modal;
 	const button = new ButtonComponent(el).setIcon('rocket').setCta();
+	const { installed, ignoredUpdates } = plugin.settings;
 
-	const toUpdate = Object.values(modal.plugin.settings.installed).filter(
-		(item) => item['toUpdate']
+	const toUpdate = Object.values(installed).filter(
+		(item) => item['toUpdate'] && !isUpdateIgnored(ignoredUpdates, item.id)
 	);
 	if (toUpdate.length) button.setClass('red');
 
@@ -260,10 +266,15 @@ export const checkbox = (
  * Sets toUpdate flag on plugins that have a newer version available.
  */
 async function searchUpdates(modal: QPSModal): Promise<void> {
-	const { installed } = modal.plugin.settings;
+	const { installed, ignoredUpdates } = modal.plugin.settings;
 	let open = false;
 	let count = 0;
 	for (const item of Object.values(installed)) {
+		if (isUpdateIgnored(ignoredUpdates, item.id)) {
+			item.toUpdate = false;
+			continue;
+		}
+
 		// is dev ?
 		if (!item.dir) continue;
 		const filePath = modal.app.vault.adapter.getFullPath(item.dir);
@@ -1206,10 +1217,36 @@ async function contextMenuQPS(
 				isDevPlugin = fs.existsSync(packageJsonPath);
 			}
 		}
+		const ignored = isUpdateIgnored(
+			plugin.settings.ignoredUpdates,
+			matchingItem.id
+		);
+
+		menu.addItem((item) => {
+			item.setTitle(ignored ? 'Updates ignored' : 'Ignore updates')
+				.setIcon('circle-slash')
+				.setChecked(ignored)
+				.setDisabled(ignored)
+				.onClick(async () => {
+					if (
+						isUpdateIgnored(plugin.settings.ignoredUpdates, matchingItem.id)
+					) {
+						return;
+					}
+					plugin.settings.ignoredUpdates.push({
+						id: matchingItem.id,
+						name: matchingItem.name
+					});
+					matchingItem.toUpdate = false;
+					await plugin.saveSettings();
+					await reOpenModal(modal);
+				});
+		});
 
 		menu.addItem((item) => {
 			let disabled = false;
-			disabled = matchingItem.id === 'quick-plugin-switcher' || isDevPlugin;
+			disabled =
+				matchingItem.id === 'quick-plugin-switcher' || isDevPlugin || ignored;
 
 			const { commPlugins } = plugin.settings;
 			item.setTitle('Update plugin!')
@@ -1319,6 +1356,14 @@ export async function updatePlugin(
 	matchingItem: PluginInstalled,
 	commPlugins: Record<string, PluginCommInfo>
 ): Promise<void> {
+	if (
+		isUpdateIgnored(modal.plugin.settings.ignoredUpdates, matchingItem.id)
+	) {
+		matchingItem.toUpdate = false;
+		new Notice(`${matchingItem.name} is ignored for updates`, 2500);
+		return;
+	}
+
 	const { id, version } = matchingItem;
 	if (!matchingItem.dir) {
 		new Notice(`Not a published plugin`, 2500);
