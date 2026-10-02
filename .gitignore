@@ -4,14 +4,9 @@
 
 # npm
 node_modules
-package-lock.json
 
-# yarn - keep yarn.lock for version consistency
-# yarn.lock
-
-# Don't include the compiled main.js file in the repo.
-# They should be uploaded to GitHub releases instead.
-main.js
+# build output
+dist/
 
 # Exclude sourcemaps
 *.map
@@ -19,19 +14,5 @@ main.js
 # Local AI project context
 .context/
 
-# obsidian
-data.json
-
 # Exclude macOS Finder (System Explorer) View States
 .DS_Store
-
-# scss result
-main.css
-
-# VSCode - keep settings.json for yarn protection
-.vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-
-# Keep injection info for traceability
-# .injection-info.json should be committed to track injection version

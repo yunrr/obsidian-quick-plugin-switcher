@@ -1,0 +1,28 @@
+{
+  "name": "quick-plugin-switcher",
+  "author": "yun",
+  "url": "https://github.com/yunrr/obsidian-quick-plugin-switcher",
+  "version": "1.0.0",
+  "minAppVersion": "3.1.0",
+  "backends": ["all"],
+  "frontends": ["desktop", "mobile", "desktop-window", "browser-desktop", "browser-mobile"],
+  "displayName": {
+    "default": "Quick Plugin Switcher",
+    "zh-CN": "快捷插件切换"
+  },
+  "description": {
+    "default": "Quickly manage installed plugins: toggle, group, delay, bulk disable/enable, check updates. Ported from the Obsidian plugin by 3C0D.",
+    "zh-CN": "快速管理已安装插件：一键启停、分组、延迟启动、批量禁用/恢复、检查更新。移植自 3C0D 的 Obsidian 同名插件。"
+  },
+  "readme": {
+    "default": "README.md",
+    "zh-CN": "README.zh-CN.md"
+  },
+  "icon": "icon.png",
+  "keywords": [
+    "plugin manager",
+    "switcher",
+    "插件管理",
+    "插件切换"
+  ]
+}
