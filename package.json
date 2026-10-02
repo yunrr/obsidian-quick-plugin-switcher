@@ -2,7 +2,6 @@
   "name": "quick-plugin-switcher",
   "version": "1.0.0",
   "description": "SiYuan plugin: quickly switch, group, delay and update installed plugins",
-  "type": "module",
   "scripts": {
     "icon": "node scripts/gen-icon.mjs",
     "typecheck": "tsc --noEmit",
@@ -20,5 +19,8 @@
     "esbuild": "^0.25.0",
     "siyuan": "^1.2.8",
     "typescript": "^5.8.0"
+  },
+  "allowScripts": {
+    "esbuild@0.25.12": true
   }
 }
