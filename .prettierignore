@@ -1,0 +1,13 @@
+# Build output
+dist/
+main.js
+
+# Dependencies
+node_modules/
+
+# Obsidian
+data.json
+community-catalog.json
+
+# Kilo
+.kilo/

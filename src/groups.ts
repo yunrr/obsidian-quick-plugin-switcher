@@ -1,15 +1,32 @@
-import { DropdownComponent, Menu, Notice, Platform } from 'obsidian';
-import { CPModal, getManifest } from './community-plugins_modal.ts';
-import { QPSModal } from './main_modal.ts';
+import { DropdownComponent, Menu, Notice, Platform, setTooltip } from 'obsidian';
+import type { CPModal } from './community-plugins_modal.ts';
+import { formatManifestFetchFailure, getManifestResult } from './github_api.ts';
+import type { QPSModal } from './main_modal.ts';
 import {
 	createInput,
+	finishPluginBatch,
 	reOpenModal,
+	runPluginBatchForModal,
+	showPluginBatchNotice,
 	conditionalEnable,
-	isInstalled
+	installPluginFromRepository,
+	isInstalled,
+	isInstalledDevelopmentPlugin,
+	uninstallPluginAndClearSource
 } from './modal_utils.ts';
+import { confirmDevelopmentPluginUninstall } from './secondary_modals.ts';
 import { Filters, Groups, CommFilters, GroupsComm } from './types/variables.ts';
-import { removeItem } from './utils.ts';
-import { createClearGroupsMenuItem, hideOnCLick } from './modal_components.ts';
+import { isEnabled, removeItem, withHint } from './utils.ts';
+import { createClearGroupsMenuItem } from './context_menus.ts';
+import { hideOnCLick } from './modal_components.ts';
+import { withPluginBatchLock } from './plugin_batch.ts';
+import type { PluginBatchResult } from './plugin_batch.ts';
+
+const emptyPluginBatchResult = (): PluginBatchResult => ({
+	succeeded: [],
+	skipped: [],
+	failed: []
+});
 
 /** Renders the group filter dropdown, only showing non-empty groups. */
 export const byGroupDropdowns = (
@@ -19,9 +36,12 @@ export const byGroupDropdowns = (
 	const { plugin } = modal;
 	const { settings } = plugin;
 
-	if (modal instanceof QPSModal && settings.filters === Filters.byGroup) {
+	if (modal.modalKind === 'installed' && settings.filters === Filters.byGroup) {
 		getDropdownOptions(Groups, plugin.lengthAll);
-	} else if (modal instanceof CPModal && settings.filtersComm === CommFilters.byGroup) {
+	} else if (
+		modal.modalKind === 'community' &&
+		settings.filtersComm === CommFilters.byGroup
+	) {
 		getDropdownOptions(GroupsComm, Object.keys(settings.commPlugins).length);
 	}
 
@@ -57,6 +77,11 @@ export const addDelayToGroup = (
 	const currentValue = (settings.groups[groupNumber]?.time || 0).toString();
 	const input = createInput(span, currentValue);
 	if (!input) return;
+	setTooltip(
+		input,
+		'Delay in seconds. 0 or empty cancels.',
+		{ placement: 'top' }
+	);
 
 	input.onblur = async (): Promise<void> => {
 		await setDelay(input, settings, groupNumber, span, modal);
@@ -137,46 +162,77 @@ const groupMenuQPS = (
 		})
 	);
 	menu.addSeparator();
-	const toEnable = inGroup.filter((id) => installed[id].enabled === false);
+	const hasDisabledPlugins = inGroup.some((id) => !isEnabled(modal, id));
 	menu.addItem((item) =>
 		item
 			.setTitle('Enable all plugins in group')
-			.setDisabled(!inGroup.length || !toEnable.length)
+			.setDisabled(!inGroup.length || !hasDisabledPlugins)
 			.onClick(async () => {
-				if (toEnable) {
-					await Promise.all(
-						toEnable.map(async (id) => {
-							conditionalEnable(modal, id);
-							installed[id].enabled = true;
-							modal.plugin.saveSettings();
-						})
+				menu.hide();
+				await withPluginBatchLock(plugin, async () => {
+					let result = emptyPluginBatchResult();
+					try {
+						result = await runPluginBatchForModal(modal, inGroup, true, (id) =>
+							conditionalEnable(modal, id)
+						);
+					} catch (error: unknown) {
+						const message = error instanceof Error ? error.message : String(error);
+						console.error(`Enable group ${groupNumber} failed unexpectedly:`, error);
+						result.failed.push({
+							id: 'batch',
+							name: `Group ${groupNumber}`,
+							message
+						});
+					} finally {
+						for (const id of inGroup) {
+							if (installed[id]) installed[id].groupInfo.groupWasEnabled = false;
+						}
+						await finishPluginBatch(modal, () => reOpenModal(modal, false, false));
+					}
+					showPluginBatchNotice(
+						result,
+						'Re-enabled',
+						'All plugins enabled.',
+						result.succeeded.length
 					);
-
-					plugin.getLength();
-					new Notice('All plugins enabled.', 2500);
-					await reOpenModal(modal);
-				}
+				});
 			})
 	);
 
-	const toDisable = inGroup.filter((id) => installed[id].enabled === true);
+	const hasEnabledPlugins = inGroup.some((id) => isEnabled(modal, id));
 	menu.addItem((item) =>
 		item
 			.setTitle('Disable all plugins in group')
-			.setDisabled(!inGroup.length || !toDisable.length)
+			.setDisabled(!inGroup.length || !hasEnabledPlugins)
 			.onClick(async () => {
-				if (toDisable) {
-					await Promise.all(
-						toDisable.map(async (id) => {
-							modal.app.plugins.disablePluginAndSave(id);
-							installed[id].enabled = false;
-						})
+				menu.hide();
+				await withPluginBatchLock(plugin, async () => {
+					let result = emptyPluginBatchResult();
+					try {
+						result = await runPluginBatchForModal(modal, inGroup, false);
+					} catch (error: unknown) {
+						const message = error instanceof Error ? error.message : String(error);
+						console.error(`Disable group ${groupNumber} failed unexpectedly:`, error);
+						result.failed.push({
+							id: 'batch',
+							name: `Group ${groupNumber}`,
+							message
+						});
+					} finally {
+						for (const id of inGroup) {
+							if (installed[id]) {
+								installed[id].groupInfo.groupWasEnabled = result.succeeded.includes(id);
+							}
+						}
+						await finishPluginBatch(modal, () => reOpenModal(modal, false, false));
+					}
+					showPluginBatchNotice(
+						result,
+						'Disabled',
+						'All plugins disabled.',
+						result.succeeded.length
 					);
-
-					plugin.getLength();
-					new Notice('All plugins disabled.', 2500);
-					await reOpenModal(modal);
-				}
+				});
 			})
 	);
 	menu.addSeparator();
@@ -237,14 +293,14 @@ export const groupMenu = async (
 	groupNumber: number,
 	span?: HTMLSpanElement
 ): Promise<void> => {
-	if (modal instanceof QPSModal && span) {
+	if (modal.modalKind === 'installed' && span) {
 		groupMenuQPS(evt, modal, groupNumber, span);
 	} else {
 		await groupMenuCPM(evt, modal as CPModal, groupNumber);
 	}
 };
 
-async function uninstallAllPluginsInGroup(
+export async function uninstallAllPluginsInGroup(
 	modal: CPModal,
 	groupNumber: number
 ): Promise<void> {
@@ -254,17 +310,51 @@ async function uninstallAllPluginsInGroup(
 	const { plugin } = modal;
 	const { settings } = plugin;
 	const { commPlugins } = settings;
-	for (const id of inGroup) {
-		if (!isInstalled(modal.app, id)) continue;
+	const installedIds = inGroup.filter((id) => isInstalled(modal.app, id));
+	if (!installedIds.length) return;
+
+	const devPlugins = installedIds
+		.filter((id) => isInstalledDevelopmentPlugin(modal.app, id, settings))
+		.map((id) => ({ id, name: commPlugins[id]?.name ?? id }));
+	const devPluginIds = new Set(devPlugins.map((item) => item.id));
+	let allowDevUninstall = true;
+	if (devPlugins.length > 0) {
+		allowDevUninstall = await confirmDevelopmentPluginUninstall(
+			modal.app,
+			devPlugins,
+			{
+				hasOtherPluginsInGroup: installedIds.length > devPlugins.length,
+				settings
+			}
+		);
+	}
+
+	let uninstalledAny = false;
+	for (const id of installedIds) {
+		if (devPluginIds.has(id) && !allowDevUninstall) continue;
+		const pluginName = commPlugins[id]?.name ?? id;
 		try {
-			await this.app.plugins.uninstallPlugin(id);
-			new Notice(`${commPlugins[id].name} uninstalled`, 5000);
+			const uninstalled = await uninstallPluginAndClearSource(modal, id, {
+				allowDevelopment: allowDevUninstall
+			});
+			if (uninstalled) {
+				uninstalledAny = true;
+				new Notice(`${pluginName} uninstalled`, 5000);
+			}
 		} catch (error: unknown) {
 			const message = error instanceof Error ? error.message : String(error);
-			new Notice(`Failed to uninstall ${commPlugins[id].name}: ${message}`, 5000);
+			new Notice(`Failed to uninstall ${pluginName}: ${message}`, 5000);
 		}
 	}
-	await reOpenModal(modal);
+	if (devPlugins.length > 0 && !allowDevUninstall) {
+		new Notice(
+			`${devPlugins.length} development plugin${devPlugins.length === 1 ? '' : 's'} skipped.`,
+			4000
+		);
+	}
+	if (uninstalledAny) {
+		await reOpenModal(modal, false, false);
+	}
 }
 
 export async function installAllPluginsInGroup(
@@ -280,16 +370,33 @@ export async function installAllPluginsInGroup(
 			new Notice(`${commPlugins[id].name} already installed`, 5000);
 			continue;
 		}
-		const manifest = await getManifest(modal, id);
-		if (!manifest) continue;
-		const lastVersion = manifest.version;
-		await this.app.plugins.installPlugin(commPlugins[id].repo, lastVersion, manifest);
+		const manifestResult = await getManifestResult(modal, id);
+		if (manifestResult.kind !== 'success') {
+			new Notice(formatManifestFetchFailure(manifestResult, id), 5000);
+			continue;
+		}
+		try {
+			const installed = await installPluginFromRepository(
+				modal,
+				commPlugins[id].repo,
+				manifestResult.data,
+				'community'
+			);
+			if (!installed) {
+				new Notice(`${commPlugins[id].name} already installed`, 5000);
+				continue;
+			}
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : String(error);
+			new Notice(`Failed to install ${commPlugins[id].name}: ${message}`, 5000);
+			continue;
+		}
 		if (enable) {
 			await modal.app.plugins.enablePluginAndSave(id);
 			new Notice(`${commPlugins[id].name} enabled`, 5000);
 		}
 	}
-	await reOpenModal(modal);
+	await reOpenModal(modal, false, false);
 }
 
 export const getPluginsInGroup = (
@@ -299,7 +406,7 @@ export const getPluginsInGroup = (
 	const { plugin } = modal;
 	const { settings } = plugin;
 	const { installed, commPlugins } = settings;
-	if (modal instanceof QPSModal)
+	if (modal.modalKind === 'installed')
 		return Object.keys(installed).filter(
 			(id) => installed[id].groupInfo.groupIndices.indexOf(groupNumber) !== -1
 		);
@@ -330,7 +437,7 @@ export const setGroupTitle = (
 	}
 
 	for (let i = 1; i <= numberOfGroups; i++) {
-		if (modal instanceof CPModal) {
+		if (modal.modalKind === 'community') {
 			if (!settings.groupsComm[i]) {
 				settings.groupsComm[i] = {
 					name: '',
@@ -362,8 +469,7 @@ export const setGroupTitle = (
 export function addRemoveItemGroupMenuItems(
 	modal: QPSModal | CPModal,
 	submenu: Menu,
-	pluginItem: PluginInstalled | PluginCommInfo,
-	alt?: boolean
+	pluginItem: PluginInstalled | PluginCommInfo
 ): void {
 	const { plugin } = modal;
 	const { settings } = plugin;
@@ -372,7 +478,7 @@ export function addRemoveItemGroupMenuItems(
 			modal,
 			groupKey
 		);
-		const isQPS = modal instanceof QPSModal;
+		const isQPS = modal.modalKind === 'installed';
 		const getGroup = isQPS
 			? (pluginItem as PluginInstalled).groupInfo?.groupIndices.indexOf(
 					groupIndex
@@ -381,7 +487,7 @@ export function addRemoveItemGroupMenuItems(
 					groupIndex
 				) !== -1;
 		if (groupKey !== 'SelectGroup' && lengthGroup && getGroup) {
-			const value = alt ? `remove ${groupValue}` : `${groupValue}`;
+			const value = `Remove from ${groupValue}`;
 			submenu.addItem((subitem) => {
 				subitem.setTitle(value).onClick(async () => {
 					const indexes = isQPS
@@ -406,7 +512,7 @@ const getGroupIndexLength = (
 	const { settings } = modal.plugin;
 	const { installed, commPlugins } = settings;
 	const { lengthGroup, groupValue } =
-		modal instanceof QPSModal
+		modal.modalKind === 'installed'
 			? {
 					lengthGroup: Object.keys(installed).filter(
 						(id) =>
@@ -438,7 +544,7 @@ export function addRemoveGroupMenuItems(
 	const { installed, commPlugins, groups, groupsComm } = settings;
 
 	let groupName;
-	if (modal instanceof QPSModal) {
+	if (modal.modalKind === 'installed') {
 		groupName = groupNameFromIndex(Groups, groupNumber);
 	} else {
 		groupName = groupNameFromIndex(GroupsComm, groupNumber);
@@ -449,7 +555,7 @@ export function addRemoveGroupMenuItems(
 		submenu.addItem((subitem) => {
 			subitem.setTitle(`${groupValue}`).onClick(async () => {
 				let pluginsRemoved = false;
-				if (modal instanceof QPSModal) {
+				if (modal.modalKind === 'installed') {
 					for (const id of Object.keys(installed)) {
 						const index =
 							installed[id].groupInfo.groupIndices.indexOf(groupNumber);
@@ -492,33 +598,39 @@ export function addRemoveGroupMenuItems(
 export const addToGroupSubMenu = (
 	submenu: Menu,
 	pluginItem: PluginInstalled | PluginCommInfo,
-	modal: QPSModal | CPModal,
-	alt?: boolean
+	modal: QPSModal | CPModal
 ): void => {
 	Object.entries(Groups).forEach(([key, value]) => {
 		const groupIndices =
-			modal instanceof QPSModal
+			modal.modalKind === 'installed'
 				? (pluginItem as PluginInstalled).groupInfo.groupIndices
 				: (pluginItem as PluginCommInfo).groupCommInfo.groupIndices;
 		const groupIndex = getIndexFromSelectedGroup(key);
 		if (key !== 'SelectGroup') {
-			if (alt) {
-				value = `add to ${value}`;
-			}
-			const { groups, installed } = modal.plugin.settings;
+			const title = withHint(`Add to ${value}`, `${groupIndex}`);
 			if (
 				Platform.isDesktop ||
 				(Platform.isMobile && groupIndices.indexOf(groupIndex) === -1)
 			) {
 				submenu.addItem((item) =>
 					item
-						.setTitle(value)
+						.setTitle(title)
 						.setDisabled(groupIndices.indexOf(groupIndex) !== -1)
 						.onClick(async () => {
 							if (groupIndices.length === 6) return;
 							groupIndices?.push(groupIndex);
-							if (groups[groupIndex].hidden)
-								installed[pluginItem.id].groupInfo.hidden = true;
+							const { settings } = modal.plugin;
+							const groupIsHidden =
+								modal.modalKind === 'installed'
+									? settings.groups[groupIndex]?.hidden
+									: settings.groupsComm[groupIndex]?.hidden;
+							if (groupIsHidden) {
+								if (modal.modalKind === 'installed') {
+									(pluginItem as PluginInstalled).groupInfo.hidden = true;
+								} else {
+								(pluginItem as PluginCommInfo).groupCommInfo.hidden = true;
+								}
+							}
 							await reOpenModal(modal);
 						})
 				);
@@ -535,16 +647,16 @@ export const editGroupName = (
 	const { plugin } = modal;
 	const { settings } = plugin;
 	const currentValue =
-		(modal instanceof CPModal
+		(modal.modalKind === 'community'
 			? settings.groupsComm[groupNumber]?.name || ''
 			: settings.groups[groupNumber]?.name) || '';
 
 	const updateGroupName = (value: string): void => {
-		if (modal instanceof CPModal) {
-			settings.groupsComm[groupNumber].name = value || GroupsComm[groupNumber];
+		if (modal.modalKind === 'community') {
+			settings.groupsComm[groupNumber].name = value || `Group${groupNumber}`;
 			span.textContent = settings.groupsComm[groupNumber].name;
 		} else {
-			settings.groups[groupNumber].name = value || Groups[groupNumber];
+			settings.groups[groupNumber].name = value || `Group${groupNumber}`;
 			span.textContent = settings.groups[groupNumber]?.name;
 		}
 	};
@@ -576,34 +688,28 @@ export const getEmojiForGroup = (
 	return { emoji: emojis[groupNumber - 1], color: colors[groupNumber - 1] };
 };
 
-export const getCirclesItem = (indices: number[]): string => {
+export const createCircleItem = (indices: number[]): HTMLDivElement => {
 	//move this to modal utilities
+	const el = document.createElement('div');
+	el.className = 'qps-item-line-group';
+	el.textContent = '\u00A0';
 	const len = indices.length;
-	let background = '';
 	if (len === 1) {
 		const { color } = getEmojiForGroup(indices[len - 1]);
-		background = `background: ${color};`;
+		el.style.background = color;
 	} else if (len === 2) {
 		const { color: color1 } = getEmojiForGroup(indices[len - 2]);
 		const { color: color2 } = getEmojiForGroup(indices[len - 1]);
-		background = `background: linear-gradient(90deg, ${color1} 50%, ${color2} 50%);`;
+		el.style.background = `linear-gradient(270deg, ${color1} 50%, ${color2} 50%)`;
 	}
-
-	const content = `<div
-            style="${background}"
-            class="qps-item-line-group"
-            >
-            &nbsp;
-            </div>
-            `;
-	return content;
+	return el;
 };
 
 export function groupIsEmpty(groupIndex: number, modal: QPSModal | CPModal): boolean {
 	const { plugin } = modal;
 	const { settings } = plugin;
 	const { installed, commPlugins } = settings;
-	if (modal instanceof QPSModal) {
+	if (modal.modalKind === 'installed') {
 		return !Object.keys(installed).some(
 			(id) => installed[id].groupInfo.groupIndices.indexOf(groupIndex) !== -1
 		);
@@ -656,4 +762,50 @@ export function groupNbFromEmoticon(el: HTMLElement): number {
 /** Reads the group number from the first character of the group name span text. */
 export function groupNbFromGrpName(groupName: string | undefined): number {
 	return parseInt(groupName?.slice(0, 1) ?? '0');
+}
+
+/**
+ * Handles numeric group-assignment hotkeys (1..numberOfGroups).
+ * Returns true if the key press was consumed as a group shortcut.
+ */
+export async function tryAddGroupHotkey(
+	keyPressed: string,
+	groupIndices: number[],
+	numberOfGroups: number,
+	isSelfPlugin: boolean,
+	addToGroup: (groupIndex: number) => Promise<void>
+): Promise<boolean> {
+	const key = parseInt(keyPressed);
+	if (key > 0 && key <= numberOfGroups && !isSelfPlugin) {
+		// UI renders up to 6 group circles; keep keyboard assignment aligned.
+		if (groupIndices.length === 6) return true;
+		if (groupIndices.indexOf(key) === -1) {
+			groupIndices.push(key);
+			await addToGroup(key);
+		}
+		return true;
+	}
+	return false;
+}
+
+/** Shows a context menu to remove all or a single group from a plugin item. */
+export function showRemoveGroupsMenu(
+	modal: QPSModal | CPModal,
+	groupIndices: number[],
+	removeAll: () => Promise<void>,
+	removeOne: (groupIndex: number) => Promise<void>
+): void {
+	const menu = new Menu();
+	menu.addItem((item) => item.setTitle('Remove item group(s)').setDisabled(true));
+	menu.addSeparator();
+	menu.addItem((item) => item.setTitle('All').onClick(removeAll));
+	for (const groupIndex of groupIndices) {
+		const { emoji } = getEmojiForGroup(groupIndex);
+		menu.addItem((item) =>
+			item
+				.setTitle(`${emoji} group ${groupIndex}`)
+				.onClick(() => removeOne(groupIndex))
+		);
+	}
+	menu.showAtPosition(modal.mousePosition);
 }

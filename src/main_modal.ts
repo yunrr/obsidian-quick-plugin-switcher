@@ -1,21 +1,21 @@
 import type { App } from 'obsidian';
 import {
 	DropdownComponent,
-	Menu,
 	Modal,
 	Platform,
 	ToggleComponent,
-	setIcon
+	setIcon,
+	setTooltip
 } from 'obsidian';
 import { removeItem } from './utils.ts';
 import type QuickPluginSwitcher from './main.ts';
+import { handleContextMenu } from './context_menus.ts';
 import {
-	mostSwitchedResetButton,
 	itemToggleClass,
 	itemTextComponent,
+	openCommunityPage,
 	openGitHubRepo,
 	searchDivButtons,
-	handleContextMenu,
 	addSearch,
 	handleDblClick,
 	findMatchingItem,
@@ -31,12 +31,16 @@ import {
 	openDirectoryInFileManager,
 	pressDelay,
 	togglePlugin,
+	temporarySwitchPlugin,
+	clearTemporarySwitch,
 	reOpenModal,
 	openPluginSettings,
 	showHotkeysFor,
 	getElementFromMousePosition,
 	modeSort,
-	getHidden
+	getHidden,
+	isCommunityPluginCatalogLoaded,
+	isUnofficialPlugin
 } from './modal_utils.ts';
 import { DescriptionModal } from './secondary_modals.ts';
 import { Filters, Groups, TargetPlatform } from './types/variables.ts';
@@ -44,18 +48,25 @@ import {
 	setGroupTitle,
 	byGroupDropdowns,
 	getEmojiForGroup,
-	getCirclesItem,
+	createCircleItem,
 	rmvAllGroupsFromPlugin,
 	groupIsEmpty,
 	groupNbFromEmoticon,
 	getPluginsInGroup,
-	groupNbFromGrpName
+	groupNbFromGrpName,
+	tryAddGroupHotkey,
+	showRemoveGroupsMenu
 } from './groups.ts';
 import type { CPModal } from './community-plugins_modal.ts';
 import type { KeyToSettingsMapType } from './types/global.ts';
+import {
+	getEffectivePluginEnabled,
+	getTemporarySwitchState
+} from './temporary_switch.ts';
 
 /** Main modal for QPS — lists all installed plugins with toggle, group, and filter controls. */
 export class QPSModal extends Modal {
+	readonly modalKind = 'installed' as const;
 	header: HTMLElement;
 	items: HTMLElement;
 	search: HTMLElement;
@@ -142,6 +153,7 @@ export class QPSModal extends Modal {
 	}
 
 	async onOpen(): Promise<void> {
+		this.plugin.trackModal(this);
 		this.removeListeners();
 		const { plugin, contentEl } = this;
 		const { settings } = plugin;
@@ -167,18 +179,17 @@ export class QPSModal extends Modal {
 				all: `All(${plugin.lengthAll})`,
 				enabled: `Enabled(${plugin.lengthEnabled})`,
 				disabled: `Disabled(${plugin.lengthDisabled})`,
-				enabledFirst: `Enabled First(${plugin.lengthAll})`,
-				mostSwitched: `Most Switched(${plugin.lengthAll})`,
+				enabledFirst: 'Enabled First',
+				official: 'Official Plugins',
+				unofficial: 'Unofficial Plugins',
 				byGroup: `By Group`,
 				hidden: `Hidden(${getHidden(this, Object.keys(settings.installed)).length})`
 			})
-			.setValue(settings.filters as string)
+			.setValue(settings.filters)
 			.onChange(async (value) => {
-				settings.filters = value;
+				settings.filters = value as keyof typeof Filters;
 				await reOpenModal(this);
 			});
-
-		mostSwitchedResetButton(this, contentEl);
 
 		byGroupDropdowns(this, contentEl);
 	};
@@ -202,6 +213,13 @@ export class QPSModal extends Modal {
 						},
 						(el) => {
 							circleCSSModif(this, el, i);
+							setTooltip(
+								el,
+								this.app.isMobile
+									? 'Group color. Double-tap: shared startup delay.'
+									: 'Group color. Double-click: shared startup delay.',
+								{ placement: 'top' }
+							);
 						}
 					);
 
@@ -212,6 +230,11 @@ export class QPSModal extends Modal {
 							text: `${groupKey}`
 						},
 						(el) => {
+							setTooltip(
+								el,
+								`${this.app.isMobile ? 'Double-tap' : 'Double-click'}: rename. H: hide/show this group's plugins.`,
+								{ placement: 'top' }
+							);
 							const { plugin } = this;
 							const { settings } = plugin;
 							const hidden = settings.groups[i]?.hidden;
@@ -224,52 +247,155 @@ export class QPSModal extends Modal {
 						}
 					);
 
-					const groupNumberText = cont.createSpan({
-						cls: 'shortcut-number',
-						text: `${i}:`
-					});
+					const groupNumberText = cont.createSpan(
+						{
+							cls: 'shortcut-number',
+							text: `${i}:`
+						},
+						(el) =>
+							setTooltip(
+								el,
+								`Press ${i} over a plugin to add it to this group.`,
+								{ placement: 'top' }
+							)
+					);
 					span.insertBefore(groupNumberText, span.firstChild);
 				}
 			);
 		}
 
 		if (!this.app.isMobile) {
-			contentEl.createSpan({
-				text: `> (h)👁️ (🖱️x2)name`
-			});
+			contentEl.createSpan({ text: '> ' });
+			contentEl.createSpan({ text: '(h)' });
+			contentEl.createSpan(
+				{ cls: 'qps-hide-groups-icon', text: '🚫' },
+				(el) =>
+					setTooltip(el, 'Over a group: hide/show its plugins.', {
+						placement: 'top'
+					})
+			);
+			contentEl.createSpan({ text: ' ' });
+			contentEl.createSpan(
+				{ text: '(🖱️x2)name' },
+				(el) =>
+					setTooltip(el, 'Double-click a group name: rename.', {
+						placement: 'top'
+					})
+			);
 		} else {
-			contentEl.createSpan({
-				text: `(🖱️x2)name,icon:delay (🖱️...)context-menu`
-			});
+			contentEl.createSpan(
+				{ text: '(🖱️x2)name,' },
+				(el) =>
+					setTooltip(el, 'Double-tap a group name: rename.', {
+						placement: 'top'
+					})
+			);
+			contentEl.createSpan(
+				{ text: 'icon:delay ' },
+				(el) =>
+					setTooltip(
+						el,
+						'Double-tap circle: shared delay.',
+						{ placement: 'top' }
+					)
+			);
+			contentEl.createSpan(
+				{ text: '(🖱️...)context-menu' },
+				(el) =>
+					setTooltip(
+						el,
+						'Long-press: group options.',
+						{ placement: 'top' }
+					)
+			);
 		}
 	}
 
 	setHotKeysdesc(): void {
 		const numberOfGroups = this.plugin.settings.numberOfGroups;
-		this.hotkeysDesc.createSpan(
-			{
-				text: `(1-${numberOfGroups})➕ (0)❌ (f)📁 `
-			},
-			(el) => {
-				el.createSpan({ text: '(g)' }, (el) => {
-					const gitHubIcon = el.createSpan({ cls: 'git-hub-icon' });
-					setIcon(gitHubIcon, 'github');
+		this.hotkeysDesc.createSpan({}, (el) => {
+			el.createSpan(
+				{ text: `(1-${numberOfGroups})➕ ` },
+				(hint) =>
+					setTooltip(
+						hint,
+						'Over a plugin: add to a group.',
+						{ placement: 'top' }
+					)
+			);
+			el.createSpan(
+				{ text: '(Del)❌ ' },
+				(hint) =>
+					setTooltip(
+						hint,
+						'Over a plugin: remove its group.',
+						{ placement: 'top' }
+					)
+			);
+			el.createSpan(
+				{ text: '(f)📁 ' },
+				(hint) =>
+					setTooltip(hint, 'Over a plugin: open its folder.', {
+						placement: 'top'
+					})
+			);
+			el.createSpan({ text: '(g)' }, (hint) => {
+				setTooltip(hint, 'Over a plugin: open its GitHub.', {
+					placement: 'top'
 				});
-				el.createSpan({
-					text: ` (ctrl)ℹ️ (s)⚙️ (h)⌨️ `
-				});
-				el.createSpan({
+				const gitHubIcon = hint.createSpan({ cls: 'git-hub-icon' });
+				setIcon(gitHubIcon, 'github');
+			});
+			el.createSpan(
+				{ text: ' (ctrl)🚩 ' },
+				(hint) =>
+					setTooltip(
+						hint,
+						'Over a plugin name: quick info.',
+						{ placement: 'top' }
+					)
+			);
+			el.createSpan(
+				{ text: '(i)🌐 ' },
+				(hint) =>
+					setTooltip(hint, 'Over a plugin: community page.', {
+						placement: 'top'
+					})
+			);
+			el.createSpan(
+				{ text: '(s)⚙️ ' },
+				(hint) =>
+					setTooltip(hint, 'Over a plugin: its settings.', {
+						placement: 'top'
+					})
+			);
+			el.createSpan(
+				{ text: '(h)⌨️ ' },
+				(hint) =>
+					setTooltip(hint, 'Over a plugin: its hotkeys.', {
+						placement: 'top'
+					})
+			);
+			el.createSpan(
+				{
 					cls: 'qps-hk-desc-last-part',
-					text: `(🖱️x2)delay`
-				});
-			}
-		);
+					text: '(🖱️x2)delay'
+				},
+				(hint) =>
+					setTooltip(
+						hint,
+						'Double-click a plugin name: startup delay. 0 or empty cancels.',
+						{ placement: 'top' }
+					)
+			);
+		});
 	}
 
 	async addItems(value: string): Promise<void> {
 		const { plugin } = this;
 		const { settings } = plugin;
 		const { installed, filters } = settings;
+		const catalogLoaded = isCommunityPluginCatalogLoaded(settings);
 
 		let listItems = doSearchQPS(this, value, installed);
 		listItems = modeSort(this, plugin, listItems);
@@ -282,10 +408,21 @@ export class QPSModal extends Modal {
 			) {
 				return false;
 			}
-			if (filters === Filters.enabled && !installed[id].enabled) {
+			if (filters === Filters.official || filters === Filters.unofficial) {
+				if (!catalogLoaded) return false;
+				const unofficial = isUnofficialPlugin(this.app, installed[id], settings);
+				if (
+					(filters === Filters.official && unofficial) ||
+					(filters === Filters.unofficial && !unofficial)
+				) {
+					return false;
+				}
+			}
+			const enabled = getEffectivePluginEnabled(plugin, installed[id]);
+			if (filters === Filters.enabled && !enabled) {
 				return false;
 			}
-			if (filters === Filters.disabled && installed[id].enabled) {
+			if (filters === Filters.disabled && enabled) {
 				return false;
 			}
 			return true;
@@ -297,7 +434,7 @@ export class QPSModal extends Modal {
 			const input = itemTextComponent(installed[id], itemContainer);
 			itemContainer.setAttribute('data-plugin-id', id);
 			itemToggleClass(this, installed[id], itemContainer);
-			addGroupCircles(input, installed[id]);
+			addGroupCircles(this, input, installed[id]);
 
 			if (this.app.isMobile) {
 				itemContainer.createEl('div', { cls: 'button-container' }, (el) =>
@@ -309,22 +446,39 @@ export class QPSModal extends Modal {
 
 	/** Sets the delay for a plugin and re-enables it so the delay takes effect immediately. */
 	addDelay = async (id: string, input: HTMLInputElement): Promise<void> => {
+		await this.updateDelay(id, input.value);
+	};
+
+	removeDelay = async (id: string): Promise<void> => {
+		await this.updateDelay(id, '');
+	};
+
+	private updateDelay = async (id: string, value: string): Promise<void> => {
 		const { plugin } = this;
 		const { settings } = plugin;
 		const { installed } = settings;
-		installed[id].delayed = true;
-		installed[id].time = parseInt(input.value) || 0;
+		const pluginItem = installed[id];
+		const wasDelayed = pluginItem.delayed;
+		pluginItem.time = Math.max(0, Number.parseInt(value, 10) || 0);
+		pluginItem.delayed = pluginItem.time > 0;
 
-		if (installed[id].time === 0) {
-			installed[id].delayed = false;
+		if (
+			wasDelayed &&
+			!pluginItem.delayed &&
+			pluginItem.enabled &&
+			pluginItem.target !== TargetPlatform.Desktop &&
+			pluginItem.target !== TargetPlatform.Mobile
+		) {
+			await this.app.plugins.enablePluginAndSave(id);
 		}
-		if (installed[id].delayed && installed[id].enabled) {
+		if (pluginItem.delayed && pluginItem.enabled) {
 			await delayedReEnable(this, id);
 		}
 		await reOpenModal(this);
 	};
 
 	onClose(): void {
+		this.plugin.untrackModal(this);
 		const { contentEl } = this;
 		contentEl.empty();
 		this.removeListeners();
@@ -339,7 +493,7 @@ export function circleCSSModif(
 ): void {
 	const { color } = getEmojiForGroup(groupIndex);
 	el.style.backgroundColor = color;
-	if (modal instanceof QPSModal) {
+	if (modal.modalKind === 'installed') {
 		const { settings } = modal.plugin;
 		el.textContent = (
 			settings.groups[groupIndex]?.time ? settings.groups[groupIndex].time : ''
@@ -363,50 +517,108 @@ const itemTogglePluginButton = (
 	const disable =
 		(pluginItem.id === 'quick-plugin-switcher' || desktopOnlyOff || platformOff) ??
 		false;
-	const enabled = desktopOnlyOff ? false : pluginItem.enabled;
-	new ToggleComponent(itemContainer)
+	const temporaryState = getTemporarySwitchState(modal.plugin, pluginItem.id);
+	const enabled = desktopOnlyOff
+		? false
+		: getEffectivePluginEnabled(modal.plugin, pluginItem);
+	itemContainer.toggleClass('qps-temporary-switch', temporaryState !== undefined);
+	const toggle = new ToggleComponent(itemContainer)
+		.setTooltip(
+			temporaryState === undefined
+				? 'Enable/disable. Ctrl+click: temporary.'
+				: `Temporary ${enabled ? 'enabled' : 'disabled'}. Saved: ${pluginItem.enabled ? 'enabled' : 'disabled'}. Del: restore.`
+		)
 		.setValue(enabled)
 		.setDisabled(disable)
 		.onChange(async () => {
 			await togglePlugin(modal, pluginItem); // searchInit = ? → in reOpenModal...
 		});
+	// Capture before ToggleComponent's click handler to avoid a saved toggle as well.
+	toggle.toggleEl.addEventListener('click', (event: MouseEvent) => {
+		if (!event.ctrlKey) return;
+		event.preventDefault();
+		event.stopImmediatePropagation();
+		if (!disable) {
+			void temporarySwitchPlugin(
+				modal, pluginItem, !getEffectivePluginEnabled(modal.plugin, pluginItem)
+			);
+		}
+	}, { capture: true });
 };
 
 /**
  * Renders colored group indicator circles next to the plugin name.
- * Up to 2 groups = 1 circle, 3-4 = 2 stacked circles, 5-6 = 3 stacked circles.
+ * Up to 2 groups = 1 circle, 3-4 = 2 circles, 5-6 = 3 circles.
+ * Markers are anchored at the far right of the plugin label.
  */
-const insertElements = (input: HTMLElement, tempDiv: HTMLDivElement): void => {
-	Array.from(tempDiv.children).forEach((child) =>
-		input.insertAdjacentElement('afterend', child)
-	);
-};
-
-const addGroupCircles = (input: HTMLElement, item: PluginInstalled): void => {
-	const indices = item.groupInfo.groupIndices;
+const addGroupCircles = (
+	modal: QPSModal,
+	input: HTMLElement,
+	item: PluginInstalled
+): void => {
+	const indices = [...item.groupInfo.groupIndices].sort((left, right) => left - right);
 	if (!indices.length) return;
 
-	const makeDiv = (parts: number[]): HTMLDivElement => {
-		const div = document.createElement('div');
-		div.innerHTML = getCirclesItem(parts);
-		return div;
+	const label = input.closest('.qps-plugin-label');
+	if (!label) return;
+
+	const indicators = document.createElement('div');
+	indicators.className = 'qps-plugin-groups';
+	label.appendChild(indicators);
+
+	const addIndicator = (parts: number[]): void => {
+		const indicator = createCircleItem(parts);
+
+		const groupNames = parts.map(
+			(index) =>
+				modal.plugin.settings.groups[index]?.name ||
+					Groups[`Group${index}`] ||
+					`Group ${index}`
+		);
+		setTooltip(indicator, `Group: ${groupNames.join(', ')}.`, {
+			placement: 'top'
+		});
+		indicators.appendChild(indicator);
 	};
 
 	if (indices.length < 3) {
-		insertElements(input, makeDiv(indices));
+		addIndicator(indices);
 	} else if (indices.length < 5) {
-		insertElements(input, makeDiv(indices.slice(0, 2)));
-		insertElements(input, makeDiv(indices.slice(2)));
+		addIndicator(indices.slice(0, 2));
+		addIndicator(indices.slice(2));
 	} else {
-		insertElements(input, makeDiv(indices.slice(0, 2)));
-		insertElements(input, makeDiv(indices.slice(2, 4)));
-		insertElements(input, makeDiv(indices.slice(4)));
+		addIndicator(indices.slice(0, 2));
+		addIndicator(indices.slice(2, 4));
+		addIndicator(indices.slice(4));
 	}
 };
 
 async function handleKeyDown(event: KeyboardEvent, modal: QPSModal): Promise<void> {
 	const elementFromPoint = getElementFromMousePosition(modal);
 	const pluginItemBlock = elementFromPoint?.closest('.qps-item-line') as HTMLDivElement;
+
+	// Delete is scoped to the switch; over the name it retains its group action.
+	if (pluginItemBlock && elementFromPoint?.closest('.checkbox-container') && event.key === 'Delete') {
+		event.preventDefault();
+		event.stopPropagation();
+		const item = findMatchingItem(modal, pluginItemBlock) as PluginInstalled | undefined;
+		if (item && !event.repeat && !modal.isDblClick) await clearTemporarySwitch(modal, item);
+		return;
+	}
+	// Ctrl/Cmd over the plugin name input opens short info without conflicting with Ctrl+click on the switch.
+	if (
+		pluginItemBlock &&
+		elementFromPoint?.closest('.qps-plugin-name') &&
+		(event.key === 'Control' || event.key === 'Meta')
+	) {
+		const item = findMatchingItem(modal, pluginItemBlock) as PluginInstalled | undefined;
+		if (item && !event.repeat && !modal.isDblClick) {
+			new DescriptionModal(modal.plugin.app, modal.plugin, item).open();
+		}
+		return;
+	}
+	// Modifiers do not trigger other hover hotkeys.
+	if (event.ctrlKey || event.metaKey || event.key === 'Control' || event.key === 'Meta') return;
 
 	const targetGroupIcon = elementFromPoint?.closest(
 		'.qps-circle-title-group'
@@ -452,8 +664,8 @@ export const toggleVisibility = async (
 
 /**
  * Handles keyboard shortcuts over a plugin item:
- * number keys add to group, 0/Del removes, f/g/s/h open folder/github/settings/hotkeys,
- * ctrl/meta opens the description modal.
+ * number keys add to group, Delete removes, c/f/g/s/h open community/folder/GitHub/settings/hotkeys,
+ * i opens the description modal; Ctrl+click is handled by the switch itself.
  */
 const handleHotkeysQPS = async (
 	modal: QPSModal,
@@ -466,6 +678,12 @@ const handleHotkeysQPS = async (
 	const numberOfGroups = settings.numberOfGroups;
 
 	const KeyToSettingsMap: KeyToSettingsMapType = {
+		i: async () => {
+			await plugin.ensureCatalog();
+			if (Object.hasOwn(settings.commPlugins, pluginItem.id)) {
+				openCommunityPage(pluginItem.id);
+			}
+		},
 		g: async () => await openGitHubRepo(evt, modal, pluginItem),
 		s: async () => await openPluginSettings(modal, pluginItem),
 		h: async () => await showHotkeysFor(modal, pluginItem)
@@ -489,28 +707,26 @@ const handleHotkeysQPS = async (
 	pressDelay(modal);
 
 	if (modal.isDblClick) return;
+	const isSelfPlugin = pluginItem.id === 'quick-plugin-switcher';
 	const groupIndices = pluginItem.groupInfo.groupIndices;
-	const key = parseInt(keyPressed);
 	if (
-		key > 0 &&
-		key <= numberOfGroups &&
-		!(pluginItem.id === 'quick-plugin-switcher')
+		await tryAddGroupHotkey(
+			keyPressed,
+			groupIndices,
+			numberOfGroups,
+			isSelfPlugin,
+			async (groupIndex) => {
+				if (groups[groupIndex]?.hidden) {
+					installed[pluginItem.id].groupInfo.hidden = true;
+				}
+				await reOpenModal(modal);
+			}
+		)
 	) {
-		if (groupIndices.length === 6) return;
-		const index = groupIndices.indexOf(key);
-		if (index === -1) {
-			groupIndices?.push(key);
-			if (groups[key].hidden) installed[pluginItem.id].groupInfo.hidden = true;
-			await reOpenModal(modal);
-		}
+		return;
 	} else if (keyPressed in KeyToSettingsMap) {
 		KeyToSettingsMap[keyPressed]();
-	} else if (evt.metaKey || evt.ctrlKey) {
-		new DescriptionModal(plugin.app, plugin, pluginItem).open();
-	} else if (
-		(keyPressed === 'Delete' || keyPressed === 'Backspace' || keyPressed === '0') &&
-		!(pluginItem.id === 'quick-plugin-switcher')
-	) {
+	} else if (keyPressed === 'Delete' && !isSelfPlugin) {
 		if (!groupIndices.length) return;
 		if (groupIndices.length === 1) {
 			const groupIndex = groupIndices[0];
@@ -520,29 +736,20 @@ const handleHotkeysQPS = async (
 			}
 			await reOpenModal(modal);
 		} else {
-			const menu = new Menu();
-			menu.addItem((item) =>
-				item.setTitle('Remove item group(s)').setDisabled(true).setDisabled(true)
-			);
-			menu.addSeparator();
-			menu.addItem((item) =>
-				item.setTitle('All').onClick(async () => {
+			showRemoveGroupsMenu(
+				modal,
+				groupIndices,
+				async () => {
 					await rmvAllGroupsFromPlugin(modal, pluginItem);
-				})
+				},
+				async (groupIndex) => {
+					pluginItem.groupInfo.groupIndices = removeItem(
+						pluginItem.groupInfo.groupIndices,
+						groupIndex
+					);
+					await reOpenModal(modal);
+				}
 			);
-			for (const groupIndex of groupIndices) {
-				const { emoji } = getEmojiForGroup(groupIndex);
-				menu.addItem((item) =>
-					item.setTitle(`${emoji} group ${groupIndex}`).onClick(async () => {
-						pluginItem.groupInfo.groupIndices = removeItem(
-							pluginItem.groupInfo.groupIndices,
-							groupIndex
-						);
-						await reOpenModal(modal);
-					})
-				);
-			}
-			menu.showAtPosition(modal.mousePosition);
 		}
 	}
 };

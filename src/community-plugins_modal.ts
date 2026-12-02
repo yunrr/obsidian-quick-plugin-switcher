@@ -1,34 +1,32 @@
-import type { App, TFile } from 'obsidian';
 import {
+	type App,
 	DropdownComponent,
-	Menu,
 	Modal,
-	Notice,
 	Platform,
-	type PluginManifest,
-	normalizePath,
 	prepareSimpleSearch,
-	requestUrl,
-	setIcon
+	setIcon,
+	setTooltip
 } from 'obsidian';
 import type QuickPluginSwitcher from './main.ts';
 import {
 	calculateTimeElapsed,
 	formatNumber,
 	getSelectedContent,
-	isEnabled,
 	removeItem
 } from './utils.ts';
 import {
 	pressDelay,
-	getInstalled,
-	isInstalled,
+	getOfficialCommunityPluginIds,
+	isCommunityPluginCatalogLoaded,
+	isOfficialCommunityPlugin,
 	reOpenModal,
 	getElementFromMousePosition,
 	getHidden,
 	focusSearchInput,
-	getHasNote
+	getHasNote,
+	getScrollContainer
 } from './modal_utils.ts';
+import { handleContextMenu } from './context_menus.ts';
 import {
 	addSearch,
 	checkbox,
@@ -36,32 +34,64 @@ import {
 	findMatchingItem,
 	getFilters,
 	handleClick,
-	handleContextMenu,
 	handleDblClick,
 	handleTouchStart,
 	notesButton,
 	openGitHubRepo,
 	searchCommDivButton,
-	showStats,
+	openCommunityPage,
 	vertDotsButton
 } from './modal_components.ts';
-import { ReadMeModal, SeeNoteModal } from './secondary_modals.ts';
-import { QPSModal, circleCSSModif, toggleVisibility } from './main_modal.ts';
+import { ReadMeModal } from './secondary_modals.ts';
+import { circleCSSModif, toggleVisibility } from './main_modal.ts';
 import { CommFilters, GroupsComm } from './types/variables.ts';
 import {
 	setGroupTitle,
 	byGroupDropdowns,
-	getEmojiForGroup,
-	getCirclesItem,
-	installAllPluginsInGroup,
+	createCircleItem,
 	getIndexFromSelectedGroup,
-	rmvAllGroupsFromPlugin
+	rmvAllGroupsFromPlugin,
+	tryAddGroupHotkey,
+	showRemoveGroupsMenu
 } from './groups.ts';
+import { handleNote } from './community_notes.ts';
 import type { KeyToSettingsMapType } from './types/global.ts';
 import { translation } from './translate.ts';
 
+function getCommunityPluginIds(settings: QPSSettings): string[] {
+	return getOfficialCommunityPluginIds(settings).filter((id) => settings.commPlugins[id]);
+}
+
+function getCommunityPluginState(
+	app: App,
+	settings: QPSSettings
+): { installedIds: Set<string>; enabledIds: Set<string> } {
+	const installedIds = new Set<string>();
+	const enabledIds = new Set<string>();
+
+	for (const id of getCommunityPluginIds(settings)) {
+		const installedManifest = app.plugins.manifests[id];
+		if (
+			!isOfficialCommunityPlugin(
+				app,
+				installedManifest,
+				settings.commPlugins[id],
+				settings.unofficialPluginRepos[id],
+				settings
+			)
+		) {
+			continue;
+		}
+		installedIds.add(id);
+		if (app.plugins.plugins[id]) enabledIds.add(id);
+	}
+
+	return { installedIds, enabledIds };
+}
+
 /** Main modal for the community plugins browser. Closes back to QPSModal on exit. */
 export class CPModal extends Modal {
+	readonly modalKind = 'community' as const;
 	header: HTMLElement;
 	items: HTMLElement;
 	search: HTMLElement;
@@ -72,6 +102,9 @@ export class CPModal extends Modal {
 	pressed = false;
 	mousePosition: { x: number; y: number };
 	searchInit = true;
+	private itemRenderToken = 0;
+	private itemRenderObserver: IntersectionObserver | null = null;
+	private searchDebounceCancel: (() => void) | null = null;
 
 	constructor(
 		app: App,
@@ -123,6 +156,28 @@ export class CPModal extends Modal {
 		}
 	}
 
+	/** Stores the community search debounce cancellation callback. */
+	setSearchDebounceCancel(cancel: () => void): void {
+		this.searchDebounceCancel = cancel;
+	}
+
+	/** Invalidates pending batches and disconnects the community-list observer. */
+	cancelPendingItemRender(): void {
+		this.itemRenderToken++;
+		this.itemRenderObserver?.disconnect();
+		this.itemRenderObserver = null;
+	}
+
+	/**
+	 * Cancels pending search work and incremental rendering before a refresh or close.
+	 * Keep the debounce cancel callback registered so work scheduled during an awaited
+	 * settings save can still be cancelled by the following onOpen/onClose call.
+	 */
+	cancelPendingCommunityWork(): void {
+		this.searchDebounceCancel?.();
+		this.cancelPendingItemRender();
+	}
+
 	/** Creates the DOM structure and attaches all event listeners. */
 	container(): void {
 		const { contentEl } = this;
@@ -152,6 +207,8 @@ export class CPModal extends Modal {
 	}
 
 	async onOpen(): Promise<void> {
+		this.plugin.trackModal(this);
+		this.cancelPendingCommunityWork();
 		this.removeListeners();
 		const { plugin, contentEl } = this;
 		const { settings } = plugin;
@@ -159,6 +216,10 @@ export class CPModal extends Modal {
 		this.searchInit = true;
 		contentEl.empty();
 		this.container();
+		// The community catalog is not loaded at startup: make sure it is available
+		// (local cache only, this never waits on the network) before rendering.
+		await plugin.ensureCatalog();
+		if (plugin.isUnloading()) return;
 		setGroupTitle(this, GroupsComm, settings.numberOfGroupsComm);
 		this.addHeader(this.header);
 		await addSearch(this, this.search, 'Search community plugins');
@@ -168,30 +229,49 @@ export class CPModal extends Modal {
 		this.addGroups(this, this.groups);
 		if (settings.showHotKeys && !this.app.isMobile) this.setHotKeysdesc();
 		await this.addItems(settings.search);
+		if (plugin.isUnloading() || !this.containerEl.isConnected) return;
+		if (!isCommunityPluginCatalogLoaded(settings)) {
+			// No usable cache: fetch the official registry and refresh once it arrives.
+			void plugin
+				.exeAfterDelay(plugin.pluginsCommInfo.bind(plugin))
+				.then(async (communityInfoUpdated) => {
+					if (
+						!plugin.isUnloading() &&
+						communityInfoUpdated &&
+						this.containerEl.isConnected
+					) {
+						await reOpenModal(this, false, false);
+					}
+				})
+				.catch((error: unknown) => {
+					console.error('Failed to refresh community plugins info:', error);
+				});
+		}
 	}
 
 	addHeader = (contentEl: HTMLElement): void => {
-		const { plugin } = this;
-		const { settings } = plugin;
+		const { settings } = this.plugin;
+		const commPluginIds = getCommunityPluginIds(settings);
+		const { installedIds, enabledIds } = getCommunityPluginState(
+			this.app,
+			settings
+		);
 		//dropdown filters
 		new DropdownComponent(contentEl)
 			.addOptions({
-				all: `All(${Object.keys(settings.commPlugins).length})`,
-				installed: `Installed(${getInstalled(this.app).length})`,
+				all: `All(${commPluginIds.length})`,
+				enabled: `Enabled(${enabledIds.size})`,
+				installed: `Installed(${installedIds.size})`,
 				notInstalled: Platform.isMobile
 					? 'Not Installed'
-					: `Not Installed(${
-							Object.keys(settings.commPlugins).length -
-							getInstalled(this.app).length
-						})`,
+					: `Not Installed(${commPluginIds.length - installedIds.size})`,
 				byGroup: `By Group`,
-				hidden: `Hidden(${getHidden(this, Object.keys(settings.commPlugins)).length})`,
-				hasNote: `With Note(${getHasNote(this, Object.keys(settings.commPlugins)).length})`
+				hidden: `Hidden(${getHidden(this, commPluginIds).length})`,
+				hasNote: `With Note(${getHasNote(this, commPluginIds).length})`
 			})
 			.setValue(settings.filtersComm as string)
 			.onChange(async (value: keyof typeof CommFilters) => {
 				settings.filtersComm = value;
-				await plugin.saveSettings();
 				await reOpenModal(this);
 			});
 
@@ -219,6 +299,9 @@ export class CPModal extends Modal {
 						},
 						(el) => {
 							circleCSSModif(this, el, i);
+							setTooltip(el, 'Group color on plugin cards.', {
+								placement: 'top'
+							});
 						}
 					);
 
@@ -229,6 +312,11 @@ export class CPModal extends Modal {
 							text: `${groupKey}`
 						},
 						(el) => {
+							setTooltip(
+								el,
+								`${modal.app.isMobile ? 'Double-tap' : 'Double-click'}: rename. H: hide/show this group's plugins.`,
+								{ placement: 'top' }
+							);
 							const { plugin } = modal;
 							const { settings } = plugin;
 							const hidden = settings.groupsComm[i]?.hidden;
@@ -241,320 +329,357 @@ export class CPModal extends Modal {
 						}
 					);
 
-					const groupNumberText = cont.createSpan({
-						cls: 'shortcut-number',
-						text: `${i}:`
-					});
+					const groupNumberText = cont.createSpan(
+						{
+							cls: 'shortcut-number',
+							text: `${i}:`
+						},
+						(el) =>
+							setTooltip(
+								el,
+								`Press ${i} over a plugin to add it to this group.`,
+								{ placement: 'top' }
+							)
+					);
 					span.insertBefore(groupNumberText, span.firstChild);
 				}
 			);
 		}
 		if (!this.app.isMobile) {
-			contentEl.createSpan({
-				text: `> (h)👁️ (🖱️x2)name`
-			});
+			contentEl.createSpan({ text: '> ' });
+			contentEl.createSpan({ text: '(h)' });
+			contentEl.createSpan(
+				{ cls: 'qps-hide-groups-icon', text: '🚫' },
+				(el) =>
+					setTooltip(el, 'Over a group: hide/show its plugins.', {
+						placement: 'top'
+					})
+			);
+			contentEl.createSpan({ text: ' ' });
+			contentEl.createSpan(
+				{ text: '(🖱️x2)name' },
+				(el) =>
+					setTooltip(el, 'Double-click a group name: rename.', {
+						placement: 'top'
+					})
+			);
 		} else {
-			contentEl.createSpan({
-				text: `(🖱️x2)name,icon:delay (🖱️...)context-menu`
-			});
+			contentEl.createSpan(
+				{ text: '(🖱️x2)name ' },
+				(el) =>
+					setTooltip(el, 'Double-tap a group name: rename.', {
+						placement: 'top'
+					})
+			);
+			contentEl.createSpan(
+				{ text: '(🖱️...)context-menu' },
+				(el) =>
+					setTooltip(
+						el,
+						'Long-press: group options.',
+						{ placement: 'top' }
+					)
+			);
 		}
 	}
 
 	setHotKeysdesc(): void {
 		const numberOfGroups = this.plugin.settings.numberOfGroupsComm;
-		this.hotkeysDesc.createSpan(
+		this.hotkeysDesc.createSpan({}, (el) => {
+			el.createSpan(
+				{ text: `(1-${numberOfGroups})➕ ` },
+				(hint) =>
+					setTooltip(
+						hint,
+						'Over a plugin: add to a group.',
+						{ placement: 'top' }
+					)
+			);
+			el.createSpan(
+				{ text: '(Del)❌ ' },
+				(hint) =>
+					setTooltip(
+						hint,
+						'Over a plugin: remove its group.',
+						{ placement: 'top' }
+					)
+			);
+			el.createSpan({ text: '(g)' }, (hint) => {
+				setTooltip(hint, 'Over a plugin: open its GitHub.', {
+					placement: 'top'
+				});
+				const gitHubIcon = hint.createSpan({ cls: 'git-hub-icon' });
+				setIcon(gitHubIcon, 'github');
+			});
+			el.createSpan(
+				{ text: ' (🖱️x2/ctrl)Readme ' },
+				(hint) =>
+					setTooltip(
+						hint,
+						'Open the Readme.',
+						{ placement: 'top' }
+					)
+			);
+			el.createSpan(
+				{ text: '(n)📝 ' },
+				(hint) =>
+					setTooltip(hint, 'Over a plugin: plugin notes.', {
+						placement: 'top'
+					})
+			);
+			el.createSpan(
+				{ text: '(i)🌐 ' },
+				(hint) =>
+					setTooltip(hint, 'Over a plugin: community page.', {
+						placement: 'top'
+					})
+			);
+			el.createSpan(
+				{ text: '(t)translate' },
+				(hint) =>
+					setTooltip(hint, 'Translate the selected text.', {
+						placement: 'top'
+					})
+			);
+		});
+	}
+
+	async addItems(value: string): Promise<void> {
+		this.cancelPendingItemRender();
+		const renderToken = this.itemRenderToken;
+		this.items.empty();
+
+		const { settings } = this.plugin;
+		const { commPlugins, filtersComm } = settings;
+		const { installedIds, enabledIds } = getCommunityPluginState(this.app, settings);
+		const communityPluginIds = new Set(getCommunityPluginIds(settings));
+
+		let listItems = doSearchCPM(value, commPlugins).filter((id) =>
+			communityPluginIds.has(id)
+		);
+		listItems = cpmModeSort(this, listItems, installedIds, enabledIds);
+		sortItemsBy(this, listItems);
+
+		// Match the former item-rendering behavior before dividing results into batches.
+		for (const id of listItems) {
+			const groupInfo = commPlugins[id].groupCommInfo;
+			if (groupInfo?.hidden && groupInfo.groupIndices.length === 0) {
+				groupInfo.hidden = false;
+			}
+		}
+		if (filtersComm === CommFilters.all) {
+			listItems = listItems.filter(
+				(id) => commPlugins[id].groupCommInfo?.hidden !== true
+			);
+		}
+
+		const batchSize = 50;
+		let nextIndex = 0;
+		const appendNextBatch = (): void => {
+			if (renderToken !== this.itemRenderToken) return;
+			const endIndex = Math.min(nextIndex + batchSize, listItems.length);
+			for (; nextIndex < endIndex; nextIndex++) {
+				if (renderToken !== this.itemRenderToken) return;
+				this.renderCommunityItem(
+					listItems[nextIndex],
+					value,
+					commPlugins,
+					installedIds,
+					enabledIds
+				);
+			}
+		};
+
+		appendNextBatch();
+		if (nextIndex >= listItems.length) return;
+
+		const sentinel = this.items.createDiv({ cls: 'qps-community-load-more' });
+		sentinel.setAttribute('aria-hidden', 'true');
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (
+					renderToken !== this.itemRenderToken ||
+					!entries.some((entry) => entry.isIntersecting)
+				) {
+					return;
+				}
+				appendNextBatch();
+				if (nextIndex >= listItems.length) {
+					observer.disconnect();
+					if (this.itemRenderObserver === observer) {
+						this.itemRenderObserver = null;
+					}
+					sentinel.remove();
+				} else {
+					// Move and re-observe the sentinel to notify again if it remains visible.
+					observer.unobserve(sentinel);
+					this.items.appendChild(sentinel);
+					observer.observe(sentinel);
+				}
+			},
+			{ root: getScrollContainer(this.items) }
+		);
+		this.itemRenderObserver = observer;
+		observer.observe(sentinel);
+	}
+
+	/** Safely renders search highlights as text nodes instead of parsing plugin metadata as HTML. */
+	private appendHighlightedText(el: HTMLElement, value: string, text: string): void {
+		const matches =
+			value.trim() === '' ? [] : (prepareSimpleSearch(value)(text)?.matches ?? []);
+		if (!matches.length) {
+			el.appendChild(document.createTextNode(text));
+			return;
+		}
+
+		let lastIndex = 0;
+		for (const [start, end] of matches) {
+			const matchStart = Math.max(lastIndex, Math.min(text.length, start));
+			const matchEnd = Math.max(matchStart, Math.min(text.length, end));
+			if (matchStart > lastIndex) {
+				el.appendChild(document.createTextNode(text.slice(lastIndex, matchStart)));
+			}
+			if (matchEnd > matchStart) {
+				el.createSpan({
+					cls: 'highlighted',
+					text: text.slice(matchStart, matchEnd)
+				});
+			}
+			lastIndex = matchEnd;
+		}
+		if (lastIndex < text.length) {
+			el.appendChild(document.createTextNode(text.slice(lastIndex)));
+		}
+	}
+
+	/** Renders one community plugin card for the current incremental batch. */
+	private renderCommunityItem(
+		item: string,
+		value: string,
+		commPlugins: Record<string, PluginCommInfo>,
+		installedIds: ReadonlySet<string>,
+		enabledIds: ReadonlySet<string>
+	): void {
+		// blocks
+		const itemContainer = this.items.createEl('div', {
+			cls: 'qps-comm-block'
+		});
+		itemContainer.setAttribute('data-plugin-id', item);
+		if (Platform.isDesktop) {
+			itemContainer.addClass('qps-comm-block-desktop');
+		}
+
+		itemContainer.createEl(
+			'div',
 			{
-				text: `(1-${numberOfGroups})➕ (0)❌ `
+				cls: 'button-container'
 			},
 			(el) => {
-				el.createSpan({ text: '(g)' }, (el) => {
-					const gitHubIcon = el.createSpan({ cls: 'git-hub-icon' });
-					setIcon(gitHubIcon, 'github');
+				vertDotsButton(el);
+			}
+		);
+
+		const notesButtonContainer = itemContainer.createEl(
+			'div',
+			{
+				cls: 'button-container1'
+			},
+			(el) => {
+				notesButton(el);
+			}
+		);
+		// color background
+		if (commPlugins[item].hasNote) {
+			notesButtonContainer.addClass('notes-button-background');
+		}
+		// Render community metadata as text nodes; the registry is external input.
+		itemContainer.createDiv(
+			{ cls: 'qps-community-item-name' },
+			(el: HTMLElement) => {
+				this.appendHighlightedText(el, value, commPlugins[item].name);
+				if (installedIds.has(item)) {
+					el.createSpan({ cls: 'installed-span', text: 'installed' });
+				}
+				if (enabledIds.has(item)) {
+					const span = el.createSpan({ cls: 'enabled-span' });
+					setIcon(span, 'power');
+				}
+			}
+		);
+
+		// Author
+		itemContainer.createDiv(
+			{ cls: 'qps-community-item-author' },
+			(el: HTMLElement) => {
+				el.appendText('by ');
+				this.appendHighlightedText(el, value, commPlugins[item].author);
+			}
+		);
+
+		const pluginInfo = commPlugins[item];
+		itemContainer.createDiv(
+			{ cls: 'qps-community-item-downloads' },
+			(el: HTMLElement) => {
+				el.createSpan({ cls: 'downloads-span' }, (el) => {
+					const preSpan = el.createSpan();
+					const text =
+						pluginInfo.downloads > 0
+							? formatNumber(pluginInfo.downloads, 1).toString()
+							: '0';
+					const span = el.createSpan({
+						text: text,
+						cls: 'downloads-text-span'
+					});
+					addGroupCircles(this, span, item);
+					setIcon(preSpan, 'download-cloud');
 				});
-				el.createSpan({
-					text: ` (🖱️x2/ctrl)Readme `
-				});
-				el.createSpan({ text: '(n)📝 ' });
-				el.createSpan({ text: '(s)📊 ' });
-				el.createSpan({ text: '(t)translate' });
+			}
+		);
+
+		const lastUpdated = pluginInfo.updated > 0 ? new Date(pluginInfo.updated) : null;
+		const timeSinceUpdate = lastUpdated ? calculateTimeElapsed(lastUpdated) : '';
+		// Updated
+		itemContainer.createDiv({
+			cls: 'qps-community-item-updated',
+			text: lastUpdated ? `Updated ${timeSinceUpdate}` : 'Updated: not available yet'
+		});
+
+		// Description
+		itemContainer.createDiv(
+			{ cls: 'qps-community-item-desc' },
+			(el: HTMLElement) => {
+				this.appendHighlightedText(el, value, commPlugins[item].description);
 			}
 		);
 	}
 
-	async addItems(value: string): Promise<void> {
-		const { plugin } = this;
-		const { settings } = plugin;
-		const { commPlugins, pluginStats } = settings;
-		let listItems = doSearchCPM(value, commPlugins);
-		listItems = cpmModeSort(this, listItems);
-		sortItemsBy(this, listItems);
-		await this.drawItemsAsync(listItems, pluginStats, value);
-	}
-
-	/** Wraps search matches in <span class="highlighted"> for visual highlighting. */
-	highlightSpan(value: string, text: string): string {
-		if (value.trim() === '') return text;
-
-		const search = prepareSimpleSearch(value)(text);
-		const matches = search?.matches || [];
-		if (!matches.length) return text;
-
-		let result = '';
-		let lastIndex = 0;
-
-		matches.forEach(([start, end]) => {
-			result += text.slice(lastIndex, start);
-			result += `<span class="highlighted">${text.slice(start, end)}</span>`;
-			lastIndex = end;
-		});
-		result += text.slice(lastIndex);
-
-		return result;
-	}
-
-	/**
-	 * Renders items in batches of 50 to avoid blocking the UI on large plugin lists.
-	 */
-	async drawItemsAsync(
-		listItems: string[],
-		pluginStats: PackageInfoData,
-		value: string
-	): Promise<void> {
-		const batchSize = 50;
-		let index = 0;
-
-		const { plugin } = this;
-		const { settings } = plugin;
-		const { commPlugins, filtersComm } = settings;
-
-		while (index < listItems.length) {
-			const batch = listItems.slice(index, index + batchSize);
-			const promises = batch.map(async (item) => {
-				if (
-					commPlugins[item].groupCommInfo?.hidden &&
-					!commPlugins[item].groupCommInfo.groupIndices.length
-				) {
-					commPlugins[item].groupCommInfo.hidden = false;
-				} //if removed from group
-				if (filtersComm !== CommFilters.byGroup) {
-					if (
-						commPlugins[item].groupCommInfo?.hidden &&
-						filtersComm === 'all'
-					) {
-						return;
-					}
-				}
-				// blocks
-				const itemContainer = this.items.createEl('div', {
-					cls: 'qps-comm-block'
-				});
-				itemContainer.setAttribute('data-plugin-id', item);
-
-				if (this.app.isMobile) {
-					itemContainer.createEl(
-						'div',
-						{
-							cls: 'button-container'
-						},
-						(el) => {
-							vertDotsButton(el);
-						}
-					);
-				}
-
-				const notesButtonContainer = itemContainer.createEl(
-					'div',
-					{
-						cls: 'button-container1'
-					},
-					(el) => {
-						notesButton(el);
-					}
-				);
-				// higher because only 1 button
-				if (Platform.isDesktop) {
-					notesButtonContainer.addClass('button-container1-desktop');
-				}
-				// color background
-				if (commPlugins[item].hasNote) {
-					notesButtonContainer.addClass('notes-button-background');
-				}
-				// highlight search results
-				const name = this.highlightSpan(value, commPlugins[item].name);
-				const author = `by ${this.highlightSpan(value, commPlugins[item].author)}`;
-				const desc = this.highlightSpan(value, commPlugins[item].description);
-
-				// community plugin name
-				itemContainer.createDiv(
-					{ cls: 'qps-community-item-name' },
-					(el: HTMLElement) => {
-						const tempDiv = document.createElement('div');
-						tempDiv.innerHTML = name;
-						while (tempDiv.firstChild) {
-							el.appendChild(tempDiv.firstChild);
-						}
-						if (isInstalled(this.app, item)) {
-							el.createSpan({ cls: 'installed-span', text: 'installed' });
-						}
-						if (isEnabled(this, item)) {
-							const span = el.createSpan({ cls: 'enabled-span' });
-							setIcon(span, 'power');
-						}
-					}
-				);
-
-				//author
-				itemContainer.createDiv(
-					{ cls: 'qps-community-item-author' },
-					(el: HTMLElement) => {
-						const tempDiv = document.createElement('div');
-						tempDiv.innerHTML = author;
-						while (tempDiv.firstChild) {
-							el.appendChild(tempDiv.firstChild);
-						}
-					}
-				);
-
-				const pluginInfo = pluginStats[item];
-				itemContainer.createDiv(
-					{ cls: 'qps-community-item-downloads' },
-					(el: HTMLElement) => {
-						el.createSpan({ cls: 'downloads-span' }, (el) => {
-							const preSpan = el.createSpan();
-							const text = pluginInfo
-								? formatNumber(pluginInfo.downloads, 1).toString()
-								: '0';
-							const span = el.createSpan({
-								text: text,
-								cls: 'downloads-text-span'
-							});
-							addGroupCircles(this, span, item);
-							setIcon(preSpan, 'download-cloud');
-						});
-					}
-				);
-
-				const lastUpdated = pluginInfo ? new Date(pluginInfo.updated) : null;
-				const timeSinceUpdate = lastUpdated
-					? calculateTimeElapsed(lastUpdated)
-					: '';
-				// Updated
-				itemContainer.createDiv({
-					cls: 'qps-community-item-updated',
-					text: lastUpdated
-						? `Updated ${timeSinceUpdate}`
-						: 'Updated: not available yet'
-				});
-
-				// desc
-				itemContainer.createDiv(
-					{ cls: 'qps-community-item-desc' },
-					(el: HTMLElement) => {
-						const tempDiv = document.createElement('div');
-						tempDiv.innerHTML = desc;
-						while (tempDiv.firstChild) {
-							el.appendChild(tempDiv.firstChild);
-						}
-					}
-				);
-
-				return itemContainer;
-			});
-
-			await Promise.all(promises);
-			index += batchSize;
-		}
-	}
-
 	async onClose(): Promise<void> {
+		this.plugin.untrackModal(this);
+		this.cancelPendingCommunityWork();
 		const { contentEl } = this;
 		contentEl.empty();
 		this.removeListeners();
+		if (this.plugin.isUnloading()) return;
 		await this.plugin.installedUpdate();
-		new QPSModal(this.app, this.plugin).open();
+		if (this.plugin.isUnloading()) return;
+		this.plugin.openInstalledModal();
 		focusSearchInput(100);
 	}
 }
 
-/** Generic fetch wrapper — returns parsed JSON or null on error. */
-export async function fetchData(url: string, message?: string): Promise<unknown> {
-	try {
-		const response = await requestUrl(url);
-		if (response.status !== 200) {
-			throw new Error(`HTTP error! status: ${response.status}`);
-		}
-		return response.json;
-	} catch (e) {
-		if (message) {
-			console.warn(message, e);
-		} else {
-			console.warn(`Error fetching data from ${url}:`, e);
-		}
-		return null;
-	}
-}
-
-/** Tries README.md then README.org from the GitHub API. Returns the raw API response or null. */
-export async function getReadMe(item: PluginCommInfo): Promise<unknown> {
-	const repo = item.repo;
-	const readmeFormats = ['README.md', 'README.org'];
-
-	for (const format of readmeFormats) {
-		const repoURL = `https://api.github.com/repos/${repo}/contents/${format}`;
-		try {
-			const response = await requestUrl(repoURL);
-			if (response.status === 200) {
-				return response.json;
-			}
-		} catch {
-			// console.warn(`Error fetching ${format} for ${repo}:`, error);
-		}
-	}
-
-	console.warn(`No README found for ${repo}`);
-	return null;
-}
-
-export async function getManifest(
-	modal: CPModal | QPSModal,
-	id: string
-): Promise<PluginManifest | null> {
-	// todo check if last release is ok same manifest version
-	const { commPlugins } = modal.plugin.settings;
-	const repo = commPlugins[id]?.repo;
-	const repoURL = `https://raw.githubusercontent.com/${repo}/HEAD/manifest.json`;
-
-	return (await fetchData(
-		repoURL,
-		`Error fetching manifest for ${id}:`
-	)) as PluginManifest | null;
-}
-
-export async function getReleaseVersion(
-	modal: CPModal | QPSModal,
-	id: string,
-	manifest: PluginManifest
-): Promise<boolean> {
-	const { commPlugins } = modal.plugin.settings;
-	const repo = commPlugins[id].repo;
-	// manifest.version = "100.0.0" //debug
-
-	const releaseUrl = `https://github.com/${repo}/releases/tag/${manifest.version}`;
-
-	try {
-		const response = await requestUrl(releaseUrl);
-		if (response) return true;
-		return false;
-	} catch {
-		return false;
-	}
-}
 
 /** Sorts by the active sortBy setting, respecting the invertFiltersComm toggle. */
 function sortItemsBy(modal: CPModal, listItems: string[]): string[] {
 	const { settings } = modal.plugin;
 	const { commPlugins } = settings;
 	const { sortBy } = settings;
+	const releasedOrder = new Map<string, number>();
+
+	if (sortBy === 'Released') {
+		settings.plugins.forEach((id, index) => {
+			if (!releasedOrder.has(id)) releasedOrder.set(id, index);
+		});
+	}
 
 	const sortFunctions: { [key: string]: () => string[] } = {
 		Downloads: () =>
@@ -578,12 +703,8 @@ function sortItemsBy(modal: CPModal, listItems: string[]): string[] {
 		Released: () =>
 			listItems.sort((a, b) => {
 				// "Released" follows the order from community-plugins.json (settings.plugins).
-				const indexA = settings.plugins.findIndex(
-					(id: string) => id === commPlugins[a].id
-				);
-				const indexB = settings.plugins.findIndex(
-					(id: string) => id === commPlugins[b].id
-				);
+				const indexA = releasedOrder.get(commPlugins[a].id) ?? -1;
+				const indexB = releasedOrder.get(commPlugins[b].id) ?? -1;
 				return settings.invertFiltersComm ? indexA - indexB : indexB - indexA;
 			})
 	};
@@ -591,20 +712,22 @@ function sortItemsBy(modal: CPModal, listItems: string[]): string[] {
 	return (sortFunctions[sortBy] || sortFunctions['Downloads'])();
 }
 
-/** Applies the active filter mode (installed, notInstalled, byGroup, hidden, hasNote). */
-function cpmModeSort(modal: CPModal, listItems: string[]): string[] {
+/** Applies the active filter mode (enabled, installed, notInstalled, byGroup, hidden, hasNote). */
+function cpmModeSort(
+	modal: CPModal,
+	listItems: string[],
+	installedIds: ReadonlySet<string>,
+	enabledIds: ReadonlySet<string>
+): string[] {
 	const { settings } = modal.plugin;
 	const { filtersComm, commPlugins } = settings;
 
 	const sortFunctions: { [key: string]: () => string[] } = {
-		[CommFilters.installed]: () => {
-			const installedPlugins = getInstalled(modal.app);
-			return listItems.filter((item) => installedPlugins.includes(item));
-		},
-		[CommFilters.notInstalled]: () => {
-			const installedPlugins = getInstalled(modal.app);
-			return listItems.filter((item) => !installedPlugins.includes(item));
-		},
+		[CommFilters.enabled]: () => listItems.filter((item) => enabledIds.has(item)),
+		[CommFilters.installed]: () =>
+			listItems.filter((item) => installedIds.has(item)),
+		[CommFilters.notInstalled]: () =>
+			listItems.filter((item) => !installedIds.has(item)),
 		[CommFilters.hasNote]: () => {
 			return listItems.filter((item) => commPlugins[item].hasNote);
 		},
@@ -619,7 +742,8 @@ function cpmModeSort(modal: CPModal, listItems: string[]): string[] {
 			}
 			return listItems;
 		},
-		[CommFilters.hidden]: () => getHidden(modal, listItems),
+		[CommFilters.hidden]: () =>
+			listItems.filter((item) => commPlugins[item].groupCommInfo.hidden === true),
 		[CommFilters.all]: () => listItems
 	};
 
@@ -655,7 +779,7 @@ const handleKeyDown = async (event: KeyboardEvent, modal: CPModal): Promise<void
 
 /**
  * Handles keyboard shortcuts over a community plugin block:
- * number keys add to group, 0/Del removes, g/n/s/t open github/note/stats/translate,
+ * number keys add to group, Delete removes, g/n/i/t open GitHub/note/community page/translate,
  * ctrl/meta opens the README modal.
  */
 const handleHotkeysCPM = async (
@@ -676,61 +800,53 @@ const handleHotkeysCPM = async (
 	const KeyToSettingsMap: KeyToSettingsMapType = {
 		g: async () => await openGitHubRepo(evt, modal, pluginItem),
 		n: async () => await handleNote(evt, modal, pluginItem),
-		s: async () => showStats(pluginItem),
+		i: () => openCommunityPage(pluginItem.id),
 		t: async () => {
-			const selectedContent = getSelectedContent() ?? '';
-			await translation(modal.app, selectedContent);
+			const selectedContent = getSelectedContent();
+			if (selectedContent) await translation(modal.app, selectedContent);
 		}
 	};
 
 	const keyPressed = evt.key;
-	let groupIndices = pluginItem.groupCommInfo.groupIndices;
-	const key = parseInt(keyPressed);
-	if (key > 0 && key <= numberOfGroups) {
-		// UI renders up to 6 group circles; keep keyboard assignment aligned.
-		if (groupIndices.length === 6) return;
-		const index = groupIndices.indexOf(key);
-		if (index === -1) {
-			groupIndices.push(key);
-			if (groupsComm[key].hidden)
-				commPlugins[pluginItem.id].groupCommInfo.hidden = true;
-			await reOpenModal(modal);
-		}
+	const groupIndices = pluginItem.groupCommInfo.groupIndices;
+	if (
+		await tryAddGroupHotkey(
+			keyPressed,
+			groupIndices,
+			numberOfGroups,
+			false,
+			async (groupIndex) => {
+				if (groupsComm[groupIndex]?.hidden) {
+					commPlugins[pluginItem.id].groupCommInfo.hidden = true;
+				}
+				await reOpenModal(modal);
+			}
+		)
+	) {
+		return;
 	} else if (keyPressed in KeyToSettingsMap) {
 		KeyToSettingsMap[keyPressed]();
 	} else if (evt.metaKey || evt.ctrlKey) {
 		new ReadMeModal(plugin.app, modal, pluginItem).open();
-	} else if (
-		keyPressed === 'Delete' ||
-		keyPressed === 'Backspace' ||
-		keyPressed === '0'
-	) {
+	} else if (keyPressed === 'Delete') {
 		if (groupIndices.length === 1) {
 			pluginItem.groupCommInfo.groupIndices = [];
-			await plugin.saveSettings();
 			await reOpenModal(modal);
 		} else if (groupIndices.length > 1) {
-			const menu = new Menu();
-			menu.addItem((item) =>
-				item.setTitle('Remove item group(s)').setDisabled(true).setDisabled(true)
-			);
-			menu.addSeparator();
-			menu.addItem((item) =>
-				item.setTitle('All').onClick(async () => {
+			showRemoveGroupsMenu(
+				modal,
+				groupIndices,
+				async () => {
 					await rmvAllGroupsFromPlugin(modal, pluginItem);
-				})
+				},
+				async (groupIndex) => {
+					pluginItem.groupCommInfo.groupIndices = removeItem(
+						pluginItem.groupCommInfo.groupIndices,
+						groupIndex
+					);
+					await reOpenModal(modal);
+				}
 			);
-			for (const groupIndex of groupIndices) {
-				const { emoji } = getEmojiForGroup(groupIndex);
-				menu.addItem((item) =>
-					item.setTitle(`${emoji} group ${groupIndex}`).onClick(async () => {
-						groupIndices = removeItem(groupIndices, groupIndex);
-						await plugin.saveSettings();
-						await reOpenModal(modal);
-					})
-				);
-			}
-			menu.showAtPosition(modal.mousePosition);
 		}
 	}
 };
@@ -738,15 +854,23 @@ const handleHotkeysCPM = async (
 const addGroupCircles = (modal: CPModal, el: HTMLElement, item: string): void => {
 	const { settings } = modal.plugin;
 	const { commPlugins } = settings;
-	const indices = commPlugins[item].groupCommInfo.groupIndices;
+	const indices = [...commPlugins[item].groupCommInfo.groupIndices].sort(
+		(left, right) => left - right
+	);
 	if (!indices.length) return;
 
 	const insertElements = (parts: number[]): void => {
-		const div = document.createElement('div');
-		div.innerHTML = getCirclesItem(parts);
-		Array.from(div.children).forEach((child) =>
-			el.insertAdjacentElement('afterend', child)
+		const indicator = createCircleItem(parts);
+		const groupNames = parts.map(
+			(index) =>
+				settings.groupsComm[index]?.name ||
+					GroupsComm[`Group${index}`] ||
+					`Group ${index}`
 		);
+		setTooltip(indicator, `Group: ${groupNames.join(', ')}.`, {
+			placement: 'top'
+		});
+		el.insertAdjacentElement('afterend', indicator);
 	};
 
 	if (indices.length < 3) {
@@ -760,338 +884,3 @@ const addGroupCircles = (modal: CPModal, el: HTMLElement, item: string): void =>
 		insertElements(indices.slice(4));
 	}
 };
-
-export async function installFromList(modal: CPModal, enable = false): Promise<void> {
-	const pluginList = await getPluginListFromFile();
-
-	if (pluginList) {
-		const plugins = Object.keys(modal.plugin.settings.commPlugins).filter((id) =>
-			pluginList.includes(id)
-		);
-		await installAllPluginsInGroup(modal, plugins, enable);
-	}
-}
-
-async function getPluginListFromFile(): Promise<string[] | null> {
-	if (!Platform.isDesktop) {
-		new Notice('File import only available in desktop version', 3000);
-		return null;
-	}
-
-	const properties = ['openFile'];
-	const filePaths = (
-		window as unknown as WindowWithElectron
-	).electron!.remote.dialog.showOpenDialogSync({
-		title: 'Pick json list file of plugins to install',
-		properties,
-		filters: [{ name: 'JsonList', extensions: ['json'] }]
-	}) as string[] | undefined;
-
-	if (filePaths && filePaths.length) {
-		try {
-			// Use Node.js fs for reading files outside the vault
-			const fs = window.require('fs');
-			const contenu = fs.readFileSync(filePaths[0], 'utf-8');
-			const pluginList = JSON.parse(contenu);
-			if (Array.isArray(pluginList)) {
-				return pluginList;
-			} else {
-				console.error('this file is not a JSON list.');
-				new Notice('Error: The selected file is not a valid JSON list.', 3000);
-			}
-		} catch (erreur) {
-			const errorMsg = erreur instanceof Error ? erreur.message : String(erreur);
-			console.error('Error reading JSON file: ', errorMsg);
-			new Notice('Error: Could not read the selected JSON file.', 3000);
-		}
-	}
-	return null;
-}
-
-export async function getPluginsList(modal: CPModal, _save = false): Promise<void> {
-	const installed = getInstalled(modal.app);
-
-	if (Platform.isDesktop) {
-		// Desktop version: use file dialog
-		const filePath = (
-			window as unknown as WindowWithElectron
-		).electron!.remote.dialog.showSaveDialogSync({
-			title: 'Save installed plugins list as JSON',
-			filters: [{ name: 'JSON Files', extensions: ['json'] }]
-		}) as string | undefined;
-		if (filePath && filePath.length) {
-			try {
-				const jsonContent = JSON.stringify(installed, null, 2);
-				const fs = window.require('fs');
-				fs.writeFileSync(filePath, jsonContent);
-				new Notice(`${filePath} created`, 2500);
-			} catch (error) {
-				const errorMsg = error instanceof Error ? error.message : String(error);
-				console.error('Error saving JSON file:', errorMsg);
-			}
-		}
-	} else {
-		// Portable version: save to vault
-		try {
-			const jsonContent = JSON.stringify(installed, null, 2);
-			const fileName = `installed-plugins-${new Date().toISOString().split('T')[0]}.json`;
-			await modal.app.vault.create(fileName, jsonContent);
-			new Notice(`${fileName} created in vault root`, 2500);
-		} catch (error) {
-			const errorMsg = error instanceof Error ? error.message : String(error);
-			console.error('Error saving JSON file:', errorMsg);
-			new Notice('Error saving plugin list', 2500);
-		}
-	}
-}
-
-export async function installPluginFromOtherVault(
-	modal: CPModal,
-	enable = false
-): Promise<void> {
-	if (!Platform.isDesktop) {
-		new Notice('Import from other vault only available in desktop version', 3000);
-		return;
-	}
-
-	const dirPath = (
-		window as unknown as WindowWithElectron
-	).electron!.remote.dialog.showOpenDialogSync({
-		title: 'Select your vault directory, you want plugins list from',
-		properties: ['openDirectory']
-	}) as string[] | undefined;
-	if (dirPath && dirPath.length) {
-		const vaultPath = dirPath[0];
-		const fs = window.require('fs');
-		const path = window.require('path');
-
-		const obsidianPath = path.join(vaultPath, '.obsidian');
-		// isVault?
-		if (!fs.existsSync(obsidianPath)) {
-			new Notice('Select a vault folder!', 2500);
-			return;
-		}
-
-		// don't select actual vault!
-		const selectedVaultName = path.basename(vaultPath);
-		const currentVaultName = modal.app.vault.getName();
-
-		if (selectedVaultName === currentVaultName) {
-			new Notice('You have selected the current vault!', 2500);
-			return;
-		}
-
-		const pluginsPath = path.join(obsidianPath, 'plugins');
-		if (!fs.existsSync(pluginsPath)) {
-			new Notice("This vault doesn't contain any installed plugin!", 2500);
-			return;
-		}
-
-		const installedPlugins: string[] = [];
-		try {
-			const pluginFolders = fs.readdirSync(pluginsPath);
-
-			for (const pluginFolder of pluginFolders) {
-				const pluginFolderPath = path.join(pluginsPath, pluginFolder);
-				const packageJsonPath = path.join(pluginFolderPath, 'package.json');
-				const manifestJsonPath = path.join(pluginFolderPath, 'manifest.json');
-				const mainJsPath = path.join(pluginFolderPath, 'main.js');
-
-				if (fs.existsSync(packageJsonPath)) {
-					// Le plugin a un package.json (dev plugin)
-					continue;
-				}
-
-				if (fs.existsSync(manifestJsonPath) && fs.existsSync(mainJsPath)) {
-					const manifestContent = fs.readFileSync(manifestJsonPath, 'utf-8');
-					const manifestData = JSON.parse(manifestContent);
-					const pluginId = manifestData.id;
-					installedPlugins.push(pluginId);
-				}
-			}
-		} catch (error) {
-			const errorMsg = error instanceof Error ? error.message : String(error);
-			console.error('Error reading plugins directory:', errorMsg);
-			new Notice('Error reading plugins directory', 2500);
-			return;
-		}
-
-		if (!installedPlugins.length) {
-			new Notice('Found no plugin to install', 2500);
-			return;
-		}
-
-		const plugins = Object.keys(modal.plugin.settings.commPlugins).filter((id) => {
-			return installedPlugins.includes(id);
-		});
-		await installAllPluginsInGroup(modal, plugins, enable);
-	}
-}
-
-export async function updateNotes(plugin: QuickPluginSwitcher): Promise<void> {
-	const name = 'Community plugins notes';
-	const dir = plugin.settings.commPluginsNotesFolder;
-	const path = normalizePath(dir ? `${dir}/${name}.md` : `${name}.md`);
-	const note = this.app.vault.getAbstractFileByPath(path) as TFile;
-
-	const { commPlugins } = plugin.settings;
-
-	if (note) {
-		// The note file exists, we update the hasNote values according to the content
-		const content = await this.app.vault.read(note);
-		const h1Titles: string[] = content
-			.split('\n')
-			.filter((line: string) => line.startsWith('# '))
-			.map((line: string) => line.substring(2).trim());
-
-		for (const plugin of Object.values(commPlugins)) {
-			plugin.hasNote = h1Titles.includes(plugin.name);
-		}
-	} else {
-		// The note file does not exist, we set all hasNote values to false
-		for (const item of Object.values(commPlugins)) {
-			item.hasNote = false;
-		}
-	}
-}
-
-/**
- * Opens or creates the shared notes file, finds or creates the plugin's H1 section,
- * then opens SeeNoteModal for editing.
- */
-export async function handleNote(
-	_e: KeyboardEvent | MouseEvent | TouchEvent,
-	modal: CPModal,
-	pluginItem: PluginCommInfo,
-	_this?: ReadMeModal
-): Promise<void> {
-	const name = 'Community plugins notes';
-	const dir = modal.plugin.settings.commPluginsNotesFolder;
-	let note: TFile | null;
-	if (dir && !modal.app.vault.getAbstractFileByPath(dir)) {
-		await modal.app.vault.createFolder(dir);
-	}
-	const path = normalizePath(dir ? `${dir}/${name}.md` : `${name}.md`);
-	note = modal.app.vault.getFileByPath(path);
-
-	if (!note) {
-		await modal.app.vault.create(path, '');
-		note = modal.app.vault.getFileByPath(path);
-	}
-	let content = note ? await modal.app.vault.read(note) : '';
-	const sectionHeader = '# ' + pluginItem.name;
-	const sectionIndex = content.indexOf(sectionHeader);
-	let sectionContent = '';
-
-	if (sectionIndex !== -1) {
-		const contentAfterSection = content.substring(sectionIndex);
-		const nextSectionIndex = contentAfterSection.indexOf(
-			'\n# ',
-			sectionHeader.length
-		);
-		sectionContent =
-			nextSectionIndex !== -1
-				? contentAfterSection.substring(0, nextSectionIndex)
-				: contentAfterSection;
-		sectionContent = sectionContent.replace(sectionHeader + '\n\n', '');
-	} else {
-		if (content && !content.endsWith('\n')) {
-			content = content + '\n';
-		}
-		const added = content
-			? content + '\n' + sectionHeader + '\n\n'
-			: sectionHeader + '\n\n';
-		await modal.app.vault.modify(note as TFile, added);
-		content = await modal.app.vault.read(note as TFile);
-		sectionContent = '';
-	}
-
-	new SeeNoteModal(
-		modal.app,
-		modal,
-		pluginItem,
-		sectionContent,
-		async (result) => {
-			await cb(
-				result,
-				modal,
-				pluginItem,
-				sectionContent,
-				note as TFile,
-				content,
-				_this
-			);
-		},
-		_this
-	).open();
-}
-
-/** Callback from SeeNoteModal — handles the 4 possible outcomes: null, empty, unchanged, updated. */
-async function cb(
-	result: string | null,
-	modal: CPModal,
-	pluginItem: PluginCommInfo,
-	sectionContent: string,
-	note: TFile,
-	content: string,
-	_this?: ReadMeModal
-): Promise<void> {
-	// Case 1: Result is null - Removes the section
-	if (result === null) {
-		const updatedContent = content.replace(sectionContent, '');
-		await modal.app.vault.modify(note, updatedContent);
-		return;
-	}
-
-	// Case 2: Result is empty - Removes the section and updates settings
-	if (result.trim() === '') {
-		const regexPattern = new RegExp(
-			`# ${pluginItem.name}\n\n?${escapeRegExp(sectionContent)}\n?`,
-			'g'
-		);
-		const updatedContent = content.replace(regexPattern, '');
-		await modal.app.vault.modify(note, updatedContent);
-		await updatePluginSettings(modal, pluginItem, false);
-		reopenModals(modal, _this);
-		return;
-	}
-
-	// Case 3: Content is unchanged - Does nothing
-	if (sectionContent.trim() === result.trim()) {
-		return;
-	}
-
-	// Case 4: Content is updated
-	if (!sectionContent) {
-		await modal.app.vault.append(note, result);
-	} else {
-		const updatedContent = content.replace(sectionContent, result);
-		await modal.app.vault.modify(note, updatedContent);
-	}
-
-	await updatePluginSettings(modal, pluginItem, true);
-	reopenModals(modal, _this);
-}
-
-async function updatePluginSettings(
-	modal: CPModal,
-	pluginItem: PluginCommInfo,
-	hasNote: boolean
-): Promise<void> {
-	pluginItem.hasNote = hasNote;
-	await modal.plugin.saveSettings();
-}
-
-/** Refreshes both the ReadMeModal (if open) and the CPModal after a note change. */
-function reopenModals(modal: CPModal, _this?: ReadMeModal): void {
-	if (_this) {
-		_this.onOpen();
-	}
-	modal.searchInit = false;
-	modal.onOpen();
-}
-
-/** Escapes special regex characters in a string for safe use in RegExp constructor. */
-function escapeRegExp(string: string): string {
-	return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}

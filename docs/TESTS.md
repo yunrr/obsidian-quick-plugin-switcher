@@ -1,0 +1,88 @@
+# Tests — Quick Plugin Switcher
+
+Les cinq scripts de `scripts/` dont le nom commence par `test-` ou `check-` servent à vérifier le plugin sans ouvrir Obsidian. Chacun dure quelques secondes.
+
+## Lancer les tests
+
+Dans le dossier du dépôt, une commande à la fois :
+
+```
+yarn test:plugin-batch
+yarn test:plugin-zip
+yarn test:dev-plugin
+yarn test:catalog
+yarn check:plugin-ids
+```
+
+À chaque pull request, GitHub Actions exécute aussi `yarn build`, `yarn lint` et les quatre suites (`.github/workflows/ci.yml`). `yarn check:plugin-ids` en est exclu : il a besoin du réseau.
+
+## Ce que teste chaque script
+
+### `test-plugin-batch.ts` — `yarn test:plugin-batch`
+
+Les actions par lot : « tout activer », « tout désactiver », les groupes.
+
+- Si un plugin plante pendant une désactivation, les autres sont quand même traités.
+- Un plugin déjà activé n'est pas réactivé deux fois.
+- Deux opérations de groupe lancées en même temps ne se marchent pas dessus.
+
+Fin normale : `Plugin batch tests passed.`
+
+### `test-plugin-zip.ts` — `yarn test:plugin-zip`
+
+L'installation d'un plugin depuis un ZIP.
+
+- Un ZIP n'écrase jamais votre `data.json` (vos réglages) ni `community-catalog.json` (le cache du catalogue) situés à la racine du dossier du plugin, même écrits en majuscules (`DATA.JSON`) ou placés dans un dossier à l'intérieur du ZIP (`mon-plugin/data.json`).
+- Une mise à jour conserve vos réglages octet pour octet.
+- Si l'écriture plante en plein milieu, chaque fichier écrasé est remis dans son état d'avant et les fichiers créés par l'archive sont supprimés.
+
+Fin normale : `Release ZIP tests passed.`
+
+### `test-dev-plugin.ts` — `yarn test:dev-plugin`
+
+La protection de vos plugins de développement (dossiers contenant `.git`, `package.json` ou `node_modules`).
+
+- Ils sont reconnus comme tels ; un plugin installé depuis un ZIP qui contient `package.json` n'est pas pris à tort pour un plugin de développement.
+- Ils ne se désinstallent pas par accident : une confirmation est demandée.
+- Lors d'une désinstallation par groupe, ils sont ignorés si vous ne confirmez pas.
+- Un plugin de développement n'est jamais classé comme officiel.
+- Après une désinstallation, l'entrée QPS et les compteurs sont mis à jour même si l'ancien manifeste reste temporairement dans le registre Obsidian.
+- Activer/désactiver un plugin : l'état affiché est toujours celui d'Obsidian, même si l'opération échoue (un message le signale).
+- Les deux transitions proposées sont vérifiées : un plugin désactivé est activé temporairement avec `enablePlugin`, un plugin activé est désactivé temporairement avec `disablePlugin`. Aucune méthode `...AndSave` ni `saveSettings` n'est appelée ; l'état enregistré pour le prochain démarrage et `installed[id].enabled` restent inchangés.
+- **Clear temporary state** restaure l'état enregistré ; un commutateur ordinaire quitte lui aussi le mode temporaire et enregistre une bascule classique.
+
+Fin normale : `Development plugin protection tests passed.`
+
+#### Vérification manuelle dans Obsidian
+
+Raccourcis du switch : vérifier **Ctrl + clic** depuis les deux états et confirmer qu’aucune bascule sauvegardée ne suit la bascule temporaire. **Suppr / Delete** au survol du switch doit restaurer l’état enregistré, sans retirer de groupe. Sans marqueur temporaire, Delete ne doit rien faire sur le switch. Sur le nom, Delete conserve le retrait des groupes et le double-clic édite toujours le délai. `i` ouvre la fiche depuis les deux zones ; Ctrl seul ne l’ouvre plus. Vérifier les protections QPS/plateforme et le tooltip. Lors du retour à l’état enregistré, la notice doit annoncer « saved state restored », pas « temporarily ». Ces interactions DOM restent à vérifier dans Obsidian.
+
+Pour le parcours visuel, utiliser les [captures annotées du README](../README.md#temporary-switch-session-only) comme repères : vérifier la commande unique adaptée à l’état courant, le rouge dans les deux états temporaires, Clear et le retour au switch ordinaire. Contrôler aussi le menu d’actions sur mobile. Ces captures illustrent l’interface ; elles ne prouvent pas le résultat du test de persistance ci-dessous.
+
+Le harnais simule séparément l'état chargé et l'état sauvegardé. Il ne peut donc pas prouver comment une version donnée d'Obsidian réécrit `.obsidian/community-plugins.json` lors d'une sauvegarde ultérieure. Pour vérifier ce comportement réel :
+
+1. Choisir un plugin A activé et le passer par **Disable temporarily**.
+2. Utiliser le commutateur ordinaire d'un autre plugin B pour provoquer un `...AndSave`.
+3. Vérifier que l'identifiant de A est toujours présent dans `.obsidian/community-plugins.json`, puis redémarrer Obsidian : A doit être activé.
+4. Refaire le contrôle symétrique avec A initialement désactivé et **Enable temporarily** : son identifiant doit rester absent du fichier après le switch de B, et A doit rester désactivé au redémarrage.
+
+Si l'état temporaire de A est écrit dans ce fichier à l'étape 2 ou persiste au redémarrage, le comportement doit être signalé ; le test simulé ne permet pas de le détecter.
+
+### `test-community-catalog.ts` — `yarn test:catalog`
+
+Le cache du catalogue communautaire (`community-catalog.json`).
+
+- La migration depuis l'ancien `data.json` (qui contenait tout le catalogue) : le cache est écrit, `data.json` est allégé, et au redémarrage suivant il ne se passe plus rien.
+- Rien n'est perdu si l'écriture du cache échoue : l'ancien `data.json` reste tel quel.
+- Un cache absent, corrompu ou d'une autre version est ignoré sans planter le plugin.
+- Les sauvegardes pendant le chargement ne perdent pas vos réglages.
+
+C'est le seul à afficher une ligne `✓` par test.
+
+Fin normale : `21 passed, 0 failed`
+
+### `check-community-plugin-ids.ts` — `yarn check:plugin-ids`
+
+Pas vraiment un test. Télécharge la liste officielle des plugins communautaires depuis GitHub (**connexion Internet nécessaire**) et vérifie que chaque identifiant est accepté par `isValidPluginId()`.
+
+Fin normale : `Validated <nombre> official community plugin IDs.`

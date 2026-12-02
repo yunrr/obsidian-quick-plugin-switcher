@@ -1,8 +1,23 @@
 import type { App, SliderComponent } from 'obsidian';
-import { debounce, PluginSettingTab, Setting } from 'obsidian';
+import { debounce, Notice, PluginSettingTab, Setting } from 'obsidian';
 import type QuickPluginSwitcher from './main.ts';
 import { confirm } from './secondary_modals.ts';
 import { FolderSuggest } from './suggester.ts';
+
+const INVALID_FOLDER_CHARS = /[*"\\<>:|?]/;
+
+/** Validates a vault-relative folder path (empty string = vault root). */
+function isValidNotesFolderPath(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed) return true;
+	const segments = trimmed.split('/').filter((segment) => segment.length > 0);
+	return segments.every(
+		(segment) =>
+			segment !== '.' &&
+			segment !== '..' &&
+			!INVALID_FOLDER_CHARS.test(segment)
+	);
+}
 
 export class QPSSettingTab extends PluginSettingTab {
 	plugin: QuickPluginSwitcher;
@@ -29,7 +44,7 @@ export class QPSSettingTab extends PluginSettingTab {
 			.addToggle((toggle) => {
 				toggle.setValue(this.plugin.settings.showHotKeys).onChange((value) => {
 					this.plugin.settings.showHotKeys = value;
-					this.plugin.saveSettings();
+					void this.persistSettings();
 				});
 			});
 
@@ -43,7 +58,7 @@ export class QPSSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.keepDropDownValues)
 					.onChange((value) => {
 						this.plugin.settings.keepDropDownValues = value;
-						this.plugin.saveSettings();
+						void this.persistSettings();
 					});
 			});
 
@@ -51,24 +66,66 @@ export class QPSSettingTab extends PluginSettingTab {
 
 		const fragment = new DocumentFragment();
 		fragment.createDiv({}, (div) => {
-			div.innerHTML = `
-						Enter a new folder path or search it. <br>
-						If you provide a non existing folder path, it will be created when adding a new note.<br> 
-						If you delete the file in, you lose your notes`;
+			div.appendText('Enter a new folder path or search it.');
+			div.createEl('br');
+			div.appendText(
+				'If you provide a non existing folder path, it will be created when adding a new note.'
+			);
+			div.createEl('br');
+			div.appendText('If you delete the file in, you lose your notes');
 		});
 
 		new Setting(containerEl)
 			.setName('Community plugins notes folder')
 			.setDesc(fragment)
 			.addText((component) => {
-				component.setPlaceholder('search or type new folder');
 				const inputEl = component.inputEl;
-				new FolderSuggest(this.app, inputEl);
-				component.setValue(this.plugin.settings.commPluginsNotesFolder);
-				inputEl.onblur = async () => {
-					this.plugin.settings.commPluginsNotesFolder = component.getValue();
-					await this.plugin.saveSettings();
+				let wasInvalid = false;
+
+				const clearInvalidState = (): void => {
+					wasInvalid = false;
+					inputEl.style.borderColor = '';
+					inputEl.removeAttribute('aria-invalid');
 				};
+
+				component
+					.setPlaceholder('search or type new folder')
+					.setValue(this.plugin.settings.commPluginsNotesFolder)
+					.onChange((value) => {
+						if (!isValidNotesFolderPath(value)) {
+							if (!wasInvalid) {
+								new Notice(
+									'Invalid folder path: cannot contain * " \\ < > : | ? or "." / ".."',
+									4500
+								);
+							}
+							wasInvalid = true;
+							inputEl.style.borderColor = 'var(--text-error)';
+							inputEl.setAttribute('aria-invalid', 'true');
+							return;
+						}
+						clearInvalidState();
+						this.plugin.settings.commPluginsNotesFolder = value.trim();
+						this.debouncedPersistSettings();
+					});
+
+				const suggest = new FolderSuggest(this.app, inputEl);
+				suggest.onSelect((folder) => {
+					clearInvalidState();
+					this.plugin.settings.commPluginsNotesFolder = folder.path;
+					void this.persistSettings();
+				});
+				inputEl.addEventListener('blur', () => {
+					const value = component.getValue();
+					if (!isValidNotesFolderPath(value)) {
+						component.setValue(this.plugin.settings.commPluginsNotesFolder);
+						clearInvalidState();
+						return;
+					}
+					clearInvalidState();
+					this.plugin.settings.commPluginsNotesFolder = value.trim();
+					void this.persistSettings();
+				});
 			});
 	}
 
@@ -107,6 +164,27 @@ export class QPSSettingTab extends PluginSettingTab {
 							})
 					);
 			});
+	}
+
+	private debouncedPersistSettings = debounce(
+		() => {
+			void this.persistSettings();
+		},
+		400,
+		true
+	);
+
+	/**
+	 * Saves the settings and reports a failure instead of leaving an unhandled rejection
+	 * (the toggles cannot await, so this is the only place the error would surface).
+	 */
+	private async persistSettings(): Promise<void> {
+		try {
+			await this.plugin.saveSettings();
+		} catch (error: unknown) {
+			console.error('Quick Plugin Switcher could not save the settings:', error);
+			new Notice('Could not save the settings.', 4000);
+		}
 	}
 
 	private addGroupSlider(
@@ -152,7 +230,7 @@ export class QPSSettingTab extends PluginSettingTab {
 			} else {
 				this.plugin.settings[key] = value;
 				this.lastConfirmedValues[key] = value;
-				await this.plugin.saveSettings();
+				await this.persistSettings();
 			}
 		},
 		600,
@@ -184,6 +262,6 @@ export class QPSSettingTab extends PluginSettingTab {
 		}
 
 		settings[key] = value;
-		await this.plugin.saveSettings();
+		await this.persistSettings();
 	}
 }

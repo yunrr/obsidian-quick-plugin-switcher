@@ -1,31 +1,147 @@
-import { Platform, Plugin } from 'obsidian';
+import { Platform, Plugin, normalizePath } from 'obsidian';
 import { around } from 'monkey-around';
 import { QPSModal } from './main_modal.ts';
 import { isEnabled } from './utils.ts';
 import { QPSSettingTab } from './settings.ts';
-import { fetchData, updateNotes } from './community-plugins_modal.ts';
+import { CPModal } from './community-plugins_modal.ts';
+import { updateNotes } from './community_notes.ts';
+import { fetchData } from './github_api.ts';
 import {
 	COMMPLUGINS,
 	COMMPLUGINSTATS,
+	COMMUNITY_CATALOG_FILENAME,
 	CommFilters,
 	DEFAULT_SETTINGS,
 	Filters,
+	SortBy,
 	TargetPlatform
 } from './types/variables.ts';
-import { focusSearchInput } from './modal_utils.ts';
-import { addCommandToPlugin } from './modal_components.ts';
+import { focusSearchInput, reOpenModal } from './modal_utils.ts';
+import { addCommandToPlugin, removeCommandFromPlugin } from './plugin_commands.ts';
+import {
+	CommunityCatalogManager,
+	normalizeOfficialPluginList,
+	normalizeOfficialStats,
+	type CatalogAdapter,
+	type CommunityCatalogHost,
+	type OfficialCatalogPayload
+} from './catalog.ts';
+import {
+	clearTemporarySwitchState,
+	getEffectivePluginEnabled,
+	getTemporarySwitchState
+} from './temporary_switch.ts';
+
+/** Idle delay before the community catalog cache is read in the background. */
+const CATALOG_IDLE_LOAD_DELAY_MS = 2000;
 
 // note: if the notes file doesn't exist, the green class on noted plugins should be removed
-export default class QuickPluginSwitcher extends Plugin {
+export default class QuickPluginSwitcher extends Plugin implements CommunityCatalogHost {
 	settings: QPSSettings;
 	lengthAll = 0;
 	lengthDisabled = 0;
 	lengthEnabled = 0;
-	reset = false;
+	private scheduledTimeouts = new Set<number>();
+	private delayedPluginTimeouts = new Map<string, number>();
+	private immediatePluginEnables = new Set<string>();
+	private communityInfoUpdate: Promise<boolean> | null = null;
+	private initializationPromise: Promise<void> | null = null;
+	private activeModals = new Set<QPSModal | CPModal>();
+	private unloading = false;
+	private catalogManager: CommunityCatalogManager | null = null;
+
+	/** Vault-relative path of the community catalog cache, when the plugin folder is known. */
+	get catalogPath(): string | null {
+		const dir = this.manifest.dir;
+		if (!dir) return null;
+		return normalizePath(`${dir}/${COMMUNITY_CATALOG_FILENAME}`);
+	}
+
+	get adapter(): CatalogAdapter {
+		return this.app.vault.adapter;
+	}
+
+	/** Fetches and normalizes the official community-plugin registry. */
+	async fetchOfficialCatalog(): Promise<OfficialCatalogPayload | null> {
+		const [pluginsResponse, statsResponse] = await Promise.all([
+			fetchData(COMMPLUGINS),
+			fetchData(COMMPLUGINSTATS)
+		]);
+		const plugins = normalizeOfficialPluginList(pluginsResponse);
+		if (!plugins) {
+			console.error('Failed to fetch plugin data or stats.');
+			return null;
+		}
+		return { plugins, stats: normalizeOfficialStats(statsResponse) };
+	}
+
+	private get catalog(): CommunityCatalogManager {
+		if (!this.catalogManager) {
+			this.catalogManager = new CommunityCatalogManager(this);
+		}
+		return this.catalogManager;
+	}
+
+	/**
+	 * Makes the community catalog available in memory. Reads the local cache only, so it
+	 * never waits on the network; concurrent callers share a single load.
+	 */
+	async ensureCatalog(): Promise<void> {
+		await this.catalog.ensureCatalog();
+	}
+
+	/** Reads the catalog cache in the background, after the plugin finished starting. */
+	private scheduleCatalogWarmup(): void {
+		this.scheduleTimeout(async () => {
+			await this.catalog.ensureCatalog();
+			if (this.catalog.isLoaded) return;
+			// No usable cache: rebuild it from the official registry (throttled and coalesced).
+			await this.exeAfterDelay(this.pluginsCommInfo.bind(this));
+		}, CATALOG_IDLE_LOAD_DELAY_MS);
+	}
+
+	isUnloading(): boolean {
+		return this.unloading;
+	}
+
+	trackModal(modal: QPSModal | CPModal): void {
+		this.activeModals.add(modal);
+	}
+
+	untrackModal(modal: QPSModal | CPModal): void {
+		this.activeModals.delete(modal);
+	}
 
 	async onload(): Promise<void> {
+		this.unloading = false;
+		this.register(() => {
+			this.unloading = true;
+			for (const modal of [...this.activeModals]) {
+				modal.close();
+			}
+			this.activeModals.clear();
+			for (const timeoutId of this.scheduledTimeouts) {
+				window.clearTimeout(timeoutId);
+			}
+			this.scheduledTimeouts.clear();
+			this.delayedPluginTimeouts.clear();
+			this.catalogManager?.reset();
+		});
 		await this.loadSettings();
-		this.app.workspace.onLayoutReady(this.initializePlugin.bind(this));
+		// A legacy inline catalog is moved to the cache file in the background. data.json
+		// keeps its full content until that write has been verified.
+		void this.catalog.migrateLegacyCatalog().catch((error: unknown) => {
+			console.error(
+				'Quick Plugin Switcher could not migrate the community catalog:',
+				error
+			);
+		});
+		this.app.workspace.onLayoutReady(() => {
+			if (this.unloading) return;
+			this.initializationPromise = this.initializePlugin().catch((error: unknown) => {
+				console.error('Quick Plugin Switcher failed to initialize:', error);
+			});
+		});
 		this.addSettingTab(new QPSSettingTab(this.app, this));
 		this.addCommands();
 	}
@@ -37,6 +153,7 @@ export default class QuickPluginSwitcher extends Plugin {
 		await this.setupPluginWrappers();
 		await this.syncEnabled();
 		await this.handleDelayedPlugins();
+		this.scheduleCatalogWarmup();
 	}
 
 	/** Removes plugins from settings that are no longer installed in Obsidian. */
@@ -46,6 +163,12 @@ export default class QuickPluginSwitcher extends Plugin {
 
 		for (const pluginId of Object.keys(installed)) {
 			if (!(pluginId in manifests)) {
+				clearTemporarySwitchState(this, pluginId);
+				if (installed[pluginId].commandified) {
+					await removeCommandFromPlugin(this, installed[pluginId]);
+				}
+				delete this.settings.unofficialPluginRepos[pluginId];
+				delete this.settings.unofficialPluginZipMode[pluginId];
 				delete installed[pluginId];
 			}
 		}
@@ -56,11 +179,7 @@ export default class QuickPluginSwitcher extends Plugin {
 	 * and keep our enabled state in sync for delayed or platform-dependent plugins.
 	 */
 	async setupPluginWrappers(): Promise<void> {
-		const { wrapper1, wrapper2 } = this.wrapDisableEnablePluginAndSave(
-			Object.keys(this.settings.installed),
-			async () => await this.saveSettings()
-		);
-
+		const { wrapper1, wrapper2 } = this.wrapDisableEnablePluginAndSave();
 		this.register(wrapper1);
 		this.register(wrapper2);
 	}
@@ -71,6 +190,7 @@ export default class QuickPluginSwitcher extends Plugin {
 		// plugin has been toggled from obsidian UI ? or if is delayed unabled
 		for (const id of Object.keys(installed)) {
 			if (
+				getTemporarySwitchState(this, id) === undefined &&
 				isEnabled(this, id) !== installed[id].enabled &&
 				!installed[id].delayed &&
 				!(
@@ -100,6 +220,51 @@ export default class QuickPluginSwitcher extends Plugin {
 		);
 	}
 
+	/** Run delayed tasks only while this plugin is loaded and report async failures. */
+	private scheduleTimeout(
+		callback: () => Promise<void>,
+		delayMs: number,
+		delayedPluginId?: string
+	): void {
+		if (delayedPluginId) this.cancelDelayedPluginEnable(delayedPluginId);
+		const timeoutId = window.setTimeout(() => {
+			this.scheduledTimeouts.delete(timeoutId);
+			if (
+				delayedPluginId &&
+				this.delayedPluginTimeouts.get(delayedPluginId) === timeoutId
+			) {
+				this.delayedPluginTimeouts.delete(delayedPluginId);
+			}
+			if (this.unloading) return;
+
+			void callback().catch((error: unknown) => {
+				console.error('Quick Plugin Switcher scheduled task failed:', error);
+			});
+		}, delayMs);
+		this.scheduledTimeouts.add(timeoutId);
+		if (delayedPluginId) this.delayedPluginTimeouts.set(delayedPluginId, timeoutId);
+	}
+
+	/** Cancels a pending startup delay when a user explicitly enables the plugin. */
+	cancelDelayedPluginEnable(pluginId: string): void {
+		const timeoutId = this.delayedPluginTimeouts.get(pluginId);
+		if (timeoutId === undefined) return;
+		window.clearTimeout(timeoutId);
+		this.scheduledTimeouts.delete(timeoutId);
+		this.delayedPluginTimeouts.delete(pluginId);
+	}
+
+	/** Enables a plugin immediately, bypassing its configured startup delay. */
+	async enablePluginNow(pluginId: string): Promise<void> {
+		this.cancelDelayedPluginEnable(pluginId);
+		this.immediatePluginEnables.add(pluginId);
+		try {
+			await this.app.plugins.enablePluginAndSave(pluginId);
+		} finally {
+			this.immediatePluginEnables.delete(pluginId);
+		}
+	}
+
 	/**
 	 * At startup: re-registers commandified plugins, disables platform-mismatched plugins,
 	 * and schedules delayed plugins via setTimeout.
@@ -121,16 +286,28 @@ export default class QuickPluginSwitcher extends Plugin {
 			) {
 				if (this.isPlatformMismatch(pluginItem)) {
 					await this.app.plugins.disablePlugin(id);
-				} else {
-					if (pluginItem.delayed) {
-						const time = pluginItem.time * 1000 || 0;
-						setTimeout(
-							async () => await this.app.plugins.enablePlugin(id),
-							time
-						);
-					} else {
-						await this.app.plugins.enablePlugin(id);
+				} else if (pluginItem.delayed) {
+					// An installed plugin may already have been auto-loaded by Obsidian.
+					// Unload it without saving, then enable it after the configured delay.
+					if (this.app.plugins.getPlugin(id)) {
+						await this.app.plugins.disablePlugin(id);
 					}
+					const delay = Number.isFinite(pluginItem.time)
+						? Math.max(0, pluginItem.time * 1000)
+						: 0;
+					this.scheduleTimeout(async () => {
+						const currentItem = this.settings.installed[id];
+						if (
+							!currentItem?.enabled ||
+							this.isPlatformMismatch(currentItem) ||
+							this.app.plugins.getPlugin(id)
+						) {
+							return;
+						}
+						await this.app.plugins.enablePlugin(id);
+					}, delay, id);
+				} else {
+					await this.app.plugins.enablePlugin(id);
 				}
 			}
 
@@ -155,71 +332,104 @@ export default class QuickPluginSwitcher extends Plugin {
 		);
 	}
 
+	openInstalledModal(): QPSModal {
+		const modal = new QPSModal(this.app, this);
+		modal.open();
+		return modal;
+	}
+
+	openCommunityModal(): CPModal {
+		const modal = new CPModal(this.app, this);
+		modal.open();
+		return modal;
+	}
+
 	async openQuickPluginSwitcherModal(): Promise<void> {
+		if (this.initializationPromise) {
+			await this.initializationPromise;
+		}
+		if (this.unloading) return;
 		if (!this.settings.keepDropDownValues) {
 			this.settings.filters = Filters.all;
 			this.settings.filtersComm = CommFilters.all;
 		}
+		// The community catalog is loaded lazily: warm it from the local cache (never from
+		// the network) while the installed plugin list is refreshed, so that the official /
+		// unofficial filters and the update actions work on the first opening too.
+		const catalogReady = this.ensureCatalog();
 		await this.installedUpdate();
-		new QPSModal(this.app, this).open();
+		await catalogReady;
+		if (this.unloading) return;
+		const modal = this.openInstalledModal();
 		focusSearchInput(10);
-		await this.exeAfterDelay(this.pluginsCommInfo.bind(this));
-		setTimeout(async () => {
+		this.scheduleTimeout(async () => {
 			await updateNotes(this);
 		}, 700);
+		void this.exeAfterDelay(this.pluginsCommInfo.bind(this))
+			.then(async (communityInfoUpdated) => {
+				if (
+					!this.unloading &&
+					communityInfoUpdated &&
+					modal.containerEl.isConnected
+				) {
+					await reOpenModal(modal, false, false);
+				}
+			})
+			.catch((error: unknown) => {
+				console.error('Failed to refresh community plugins info:', error);
+			});
 	}
 
 	/**
-	 * Wraps disablePluginAndSave/enablePluginAndSave using monkey-around to intercept
-	 * calls made from Obsidian's UI and keep our internal enabled state in sync.
-	 * For delayed plugins, enablePluginAndSave is redirected to enablePlugin (no save)
-	 * so the delay logic is preserved.
+	 * Intercepts Obsidian's plugin manager methods to keep delayed-plugin state in sync.
+	 * Delayed plugins are deliberately enabled without saving Obsidian's plugin list;
+	 * QPS persists their desired state and restores them after the configured delay.
 	 */
-	wrapDisableEnablePluginAndSave(
-		stillInstalled: string[],
-		cb: () => Promise<void>
-	): { wrapper1: () => void; wrapper2: () => void } {
-		const installed = this.settings.installed || {};
-		const wrapper1 = around(this.app.plugins, {
+	wrapDisableEnablePluginAndSave(): {
+		wrapper1: () => void;
+		wrapper2: () => void;
+	} {
+		const plugin = this;
+		const manager = this.app.plugins;
+
+		const wrapper1 = around(manager, {
 			disablePluginAndSave(oldMethod) {
-				// Keep function keyword: monkey-around binds `this` to the patched plugins owner.
-				return async function (pluginId: string) {
-					if (stillInstalled.length) {
-						const id = stillInstalled.find(
-							(id) => id === pluginId && !isEnabled(this, pluginId)
-						);
-						if (
-							id &&
-							((installed[id].delayed && installed[id].time > 0) ||
-								installed[id].target === TargetPlatform.Mobile ||
-								installed[id].target === TargetPlatform.Desktop)
-						) {
-							installed[id].enabled = false;
-							cb();
-						}
+				return async function (this: typeof manager, pluginId: string) {
+					clearTemporarySwitchState(plugin, pluginId);
+					const result = await oldMethod.call(this, pluginId);
+					const pluginItem = plugin.settings.installed[pluginId];
+
+					if (
+						pluginItem &&
+						((pluginItem.delayed && pluginItem.time > 0) ||
+							plugin.isPlatformDependent(pluginItem))
+					) {
+						pluginItem.enabled = false;
+						await plugin.saveSettings();
 					}
-					return oldMethod.call(this, pluginId);
+
+					return result;
 				};
 			}
 		});
 
-		const wrapper2 = around(this.app.plugins, {
+		const wrapper2 = around(manager, {
 			enablePluginAndSave(oldMethod) {
-				// Keep function keyword: monkey-around binds `this` to the patched plugins owner.
-				return async function (pluginId: string) {
-					let altReturn = false;
-					if (stillInstalled.length) {
-						const id = stillInstalled.find(
-							(id) => id === pluginId && isEnabled(this, id)
-						);
-						if (id && installed[id].delayed && installed[id].time > 0) {
-							installed[id].enabled = true;
-							altReturn = true;
-							cb();
-						}
+				return async function (this: typeof manager, pluginId: string) {
+					clearTemporarySwitchState(plugin, pluginId);
+					const pluginItem = plugin.settings.installed[pluginId];
+
+					if (
+						pluginItem?.delayed &&
+						pluginItem.time > 0 &&
+						!plugin.immediatePluginEnables.has(pluginId)
+					) {
+						await manager.enablePlugin(pluginId);
+						pluginItem.enabled = true;
+						await plugin.saveSettings();
+						return;
 					}
-					if (altReturn)
-						return this.app.plugins.enablePlugin.call(this, pluginId);
+
 					return oldMethod.call(this, pluginId);
 				};
 			}
@@ -238,20 +448,16 @@ export default class QuickPluginSwitcher extends Plugin {
 		const manifests = this.app.plugins.manifests || {};
 
 		// plugin have been deleted from obsidian UI ?
-		const stillInstalled: string[] = [];
-
-		for (const id of Object.keys(installed)) {
-			if (id in manifests) stillInstalled.push(id);
-			else {
-				delete installed[id];
-			}
-		}
+		await this.updateInstalledPlugins();
+		const stillInstalled = new Set(Object.keys(installed));
 
 		for (const key of Object.keys(manifests)) {
 			// plugin has been toggled from obsidian UI ? or if is delayed unabled
-			const inListId = stillInstalled.find((id) => id === key);
-			if (inListId) {
-				if (isEnabled(this, key) !== installed[key].enabled) {
+			if (stillInstalled.has(key)) {
+				if (
+					getTemporarySwitchState(this, key) === undefined &&
+					isEnabled(this, key) !== installed[key].enabled
+				) {
 					if (
 						!(
 							installed[key].delayed ||
@@ -267,6 +473,9 @@ export default class QuickPluginSwitcher extends Plugin {
 							// persisting a regular enable toggle from this reconciliation step.
 							await this.app.plugins.disablePluginAndSave(key);
 							await this.app.plugins.enablePlugin(key);
+							// The wrapper records explicit disables; restore the desired state
+							// after this reconciliation-only unload/reload cycle.
+							installed[key].enabled = true;
 						}
 					}
 				}
@@ -277,7 +486,6 @@ export default class QuickPluginSwitcher extends Plugin {
 			} else {
 				const complement = {
 					enabled: isEnabled(this, key) || false,
-					switched: 0,
 					groupInfo: {
 						hidden: false,
 						groupIndices: [],
@@ -304,7 +512,7 @@ export default class QuickPluginSwitcher extends Plugin {
 		this.lengthDisabled = 0;
 
 		for (const key of Object.keys(installed)) {
-			if (installed[key].enabled) {
+			if (getEffectivePluginEnabled(this, installed[key])) {
 				this.lengthEnabled++;
 			} else {
 				this.lengthDisabled++;
@@ -312,69 +520,89 @@ export default class QuickPluginSwitcher extends Plugin {
 		}
 	}
 
-	/** Fetches community plugins list and stats, merges into settings preserving group/note data. */
+	/**
+	 * Fetches the community plugins registry, applies it to the settings (preserving
+	 * groups/notes) and stores it in the catalog cache; exeAfterDelay persists the fetch date.
+	 */
 	async pluginsCommInfo(): Promise<boolean> {
-		console.warn('Fetching community plugins info...');
-		try {
-			const plugins = (await fetchData(COMMPLUGINS)) as PluginCommInfo[];
-			const stats = (await fetchData(COMMPLUGINSTATS)) as Record<
-				string,
-				{ downloads: number; updated: number }
-			>;
-
-			if (!plugins || !stats) {
-				console.error('Failed to fetch plugin data or stats.');
-				return false;
-			}
-
-			const { commPlugins } = this.settings;
-
-			plugins.forEach((plugin: PluginCommInfo) => {
-				const updateStats = stats[plugin.id] || { downloads: 0, updated: 0 };
-				commPlugins[plugin.id] = {
-					...commPlugins[plugin.id],
-					...plugin,
-					...updateStats,
-					groupCommInfo: commPlugins[plugin.id]?.groupCommInfo || {
-						hidden: false,
-						groupIndices: []
-					},
-					hasNote: commPlugins[plugin.id]?.hasNote || false
-				};
-			});
-
-			this.settings.pluginStats = { ...this.settings.pluginStats, ...stats };
-			this.settings.plugins = plugins.map((plugin: PluginCommInfo) => plugin.id);
-			await this.saveSettings();
-			console.log('Community plugins info updated successfully.');
-			return true;
-		} catch (error) {
-			console.error('Failed to process plugin data:', error);
-			return false;
-		}
+		return await this.catalog.refreshFromNetwork();
 	}
 
-	/** Throttles func to at most once every 2 minutes to avoid hammering the GitHub API. */
-	exeAfterDelay = async (func: () => Promise<boolean>): Promise<void> => {
-		const currentTime: number = Date.now();
-		const timeSinceLastFetch = currentTime - this.settings.lastFetchExe;
+	/** Throttles community data refreshes for two minutes and coalesces concurrent requests. */
+	exeAfterDelay = async (func: () => Promise<boolean>): Promise<boolean> => {
+		if (this.communityInfoUpdate) return this.communityInfoUpdate;
 
-		if (timeSinceLastFetch < 120000) {
-			console.log('Skipping fetch: less than 2 minutes since last update');
-			return;
+		const currentTime = Date.now();
+		if (currentTime - this.settings.lastFetchExe < 120000) {
+			return false;
 		}
 
-		const success = await func();
-		if (success) {
-			this.settings.lastFetchExe = currentTime;
-			await this.saveSettings();
-		} else {
-			console.warn('Community plugins update failed, please check your connection');
+		const update = (async (): Promise<boolean> => {
+			const success = await func();
+			if (success) {
+				this.settings.lastFetchExe = Date.now();
+				await this.saveSettings();
+			} else {
+				console.warn('Community plugins update failed, please check your connection');
+			}
+			return success;
+		})();
+		this.communityInfoUpdate = update;
+
+		try {
+			return await update;
+		} finally {
+			if (this.communityInfoUpdate === update) this.communityInfoUpdate = null;
 		}
 	};
 
 	async loadSettings(): Promise<void> {
-		this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
+		const saved = (await this.loadData()) as Partial<QPSSettings> | null;
+		this.settings = {
+			...DEFAULT_SETTINGS,
+			installed: {},
+			ignoredUpdates: [],
+			wasEnabled: [],
+			groups: {},
+			plugins: [],
+			commPlugins: {},
+			unofficialPluginRepos: {},
+			unofficialPluginZipMode: {},
+			groupsComm: {},
+			...(saved ?? {})
+		};
+		this.settings.unofficialPluginRepos ??= {};
+		this.settings.unofficialPluginZipMode ??= {};
+
+		// Community catalog data lives outside data.json: keep the user part in memory and
+		// re-apply an already loaded catalog, or keep a legacy inline catalog until the
+		// migration to community-catalog.json has been verified.
+		this.catalog.applyLoadedSettings(saved, this.settings);
+
+		// Repair invalid values from older settings files instead of leaving a filter
+		// selected that does not exist in the dropdown (older releases saved "All").
+		if (!(Object.values(Filters) as string[]).includes(this.settings.filters)) {
+			this.settings.filters = Filters.all;
+		}
+		if (!(Object.values(CommFilters) as string[]).includes(this.settings.filtersComm)) {
+			this.settings.filtersComm = CommFilters.all;
+		}
+		if (!Object.hasOwn(SortBy, this.settings.sortBy)) {
+			this.settings.sortBy = 'Downloads';
+		}
+
+		this.settings.numberOfGroups = this.normalizeGroupCount(
+			this.settings.numberOfGroups
+		);
+		this.settings.numberOfGroupsComm = this.normalizeGroupCount(
+			this.settings.numberOfGroupsComm
+		);
+	}
+
+	private normalizeGroupCount(value: number): number {
+		return Number.isInteger(value)
+			? Math.min(6, Math.max(1, value))
+			: DEFAULT_SETTINGS.numberOfGroups;
 	}
 
 	async onExternalSettingsChange(): Promise<void> {
@@ -382,6 +610,6 @@ export default class QuickPluginSwitcher extends Plugin {
 	}
 
 	async saveSettings(): Promise<void> {
-		await this.saveData(this.settings);
+		await this.catalog.saveSettings();
 	}
 }

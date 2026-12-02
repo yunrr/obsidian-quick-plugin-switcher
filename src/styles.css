@@ -17,25 +17,105 @@
   padding: var(--size-4-3);
 }
 
+.qps-community-load-more {
+  grid-column: 1 / -1;
+  min-height: 1px;
+  pointer-events: none;
+}
+
 .qps-item-line {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.qps-item-line.qps-official-plugin,
+.qps-item-line.qps-unofficial-plugin {
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-left-width: 3px;
+  border-radius: var(--radius-s);
+}
+
+.qps-item-line.qps-official-plugin {
+  border-color: rgba(129, 146, 179, 0.44);
+  border-left-color: rgba(129, 146, 179, 0.72);
+  background-color: rgba(129, 146, 179, 0.03);
+}
+
+.qps-official-plugin input {
+  background-color: transparent;
+  border-color: transparent;
+  color: rgba(193, 205, 226, 0.98);
+}
+
+.qps-item-line.qps-unofficial-plugin {
+  border-color: rgba(58, 130, 139, 0.42);
+  border-left-color: rgba(75, 154, 162, 0.7);
+  background-color: rgba(45, 113, 122, 0.05);
+}
+
+.qps-unofficial-plugin input {
+  background-color: transparent;
+  border-color: transparent;
+  color: rgba(94, 165, 169, 0.98);
 }
 
 .qps-item-line .checkbox-container {
-  margin-right: 2px;
+  flex: 0 0 auto;
+  margin-right: 0;
+}
+
+.qps-item-line.qps-temporary-switch .checkbox-container {
+  background-color: var(--color-red, #e03e3e);
+}
+
+.qps-plugin-label {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.qps-item-line .qps-plugin-name {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 1.25em 0 1.25em 0.5em !important;
+  margin: 2px 0;
+}
+
+.qps-plugin-groups {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.qps-plugin-groups .qps-item-line-group {
+  flex: 0 0 auto;
 }
 
 .qps-desktop-only input {
   border-bottom: 1.3px double;
 }
 
-.qps-most-switched input {
-  color: rgba(186, 129, 75, 0.999);
-
+.qps-update input,
+.qps-update input:hover,
+.qps-update input:focus {
+  border: 3px double rgb(203, 175, 117);
 }
 
-.qps-update input {
-  border: 3px double rgb(203, 175, 117);
+.qps-update-unofficial input,
+.qps-update-unofficial input:hover,
+.qps-update-unofficial input:focus {
+  border: 3px double rgb(220, 79, 37);
 }
 
 .qps-is-mobile input {
@@ -53,12 +133,6 @@
   width: 1.15em;
   height: 1.15em;
   border-radius: 50%;
-}
-
-.qps-item-line input {
-  width: 62%;
-  padding: 1.25em 0 1.25em 0.5em !important;
-  margin: 2px 0
 }
 
 .toggle-bullet-color .checkbox-container::after {
@@ -150,6 +224,18 @@
   word-spacing: 0.5rem
 }
 
+.qps-hide-groups-icon {
+  display: inline-flex;
+  width: 1em;
+  height: 1em;
+  margin: 0 0.15em;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  line-height: 1;
+  font-size: 1em;
+}
+
 .qps-hk-desc-last-part {
   white-space: nowrap;
 }
@@ -169,6 +255,29 @@
 .qps-toggle-plugins button {
   margin-left: 5px;
   margin-bottom: 5px;
+}
+
+.qps-toggle-plugins .qps-actions-menu-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  vertical-align: middle;
+  line-height: 1;
+  color: var(--text-muted);
+  background-color: rgba(129, 146, 179, 0.12);
+  border: 1px solid rgba(129, 146, 179, 0.3);
+  border-radius: var(--radius-s);
+  transform: translateY(-2px);
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.qps-toggle-plugins .qps-actions-menu-button:hover {
+  color: var(--text-normal);
+  background-color: rgba(129, 146, 179, 0.22);
+  border-color: rgba(129, 146, 179, 0.5);
 }
 
 /* groups ------------------------- */
@@ -227,6 +336,11 @@
   flex-direction: column;
   gap: var(--size-2-1);
   user-select: text;
+}
+
+.qps-comm-block-desktop .qps-community-item-name,
+.qps-comm-block-desktop .qps-community-item-author {
+  padding-right: 3.5rem;
 }
 
 .qps-item-line .button-container,
@@ -301,10 +415,6 @@
 
 .qps-toggle-plugins .update-button {
   background-color: hsl(27, 22%, 12%);
-}
-
-.qps-toggle-plugins .update-button.red {
-  color: red;
 }
 
 .qps-toggle-plugins .update-button:hover {
@@ -416,6 +526,14 @@
 } */
 
 /* read me modal ------- end --------*/
+
+.qps-advanced-install-warning {
+  padding: var(--size-4-2) var(--size-4-3);
+  color: var(--text-warning, #e0a22b);
+  background-color: rgba(224, 162, 43, 0.12);
+  border-left: 3px solid var(--text-warning, #e0a22b);
+  border-radius: var(--radius-s);
+}
 
 .highlighted {
   background-color: #ffa6005f;

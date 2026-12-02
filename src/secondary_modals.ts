@@ -11,18 +11,54 @@ import {
 	Setting
 } from 'obsidian';
 import type QuickPluginSwitcher from './main.ts';
+import { PluginSuggest } from './suggester.ts';
 import type { CPModal } from './community-plugins_modal.ts';
-import { getManifest, getReadMe, handleNote } from './community-plugins_modal.ts';
+import { handleNote } from './community_notes.ts';
 import {
+	fetchGitHubBinary,
+	fetchGitHubJson,
+	formatGitHubRequestFailure,
+	formatPluginReleaseFailure,
+	getLatestPluginReleaseForRepository,
+	getPluginReleaseZipAsset,
+	getReadMe,
+	isGitHubReleaseAssetUrl,
+	verifyGitHubRepositoryForPlugin
+} from './github_api.ts';
+import {
+	getPluginFolderPath,
+	isDevelopmentPluginFolderOnDisk,
 	isInstalled,
+	isInstalledDevelopmentPlugin,
+	installPluginFromRepository,
+	isPluginManifest,
 	modifyGitHubLinks,
+	normalizeGitHubRepository,
 	openPluginSettings,
 	reOpenModal,
-	showHotkeysFor
+	SELF_PLUGIN_ID,
+	showHotkeysFor,
+	uninstallPluginAndClearSource,
+	type ZipModeSettings
 } from './modal_utils.ts';
-import { base64ToUint8Array, getSelectedContent, isEnabled } from './utils.ts';
-import { openGitHubRepo, getHkeyCondition } from './modal_components.ts';
+import { getSelectedContent, isEnabled } from './utils.ts';
+import {
+	extractPluginReleaseArchive,
+	MAX_RELEASE_ZIP_SIZE,
+	preparePluginReleaseArchive,
+	removePluginFolderAfterFailedZipInstall
+} from './plugin_zip.ts';
+import {
+	getCommandPaletteName,
+	setPluginCommandifiedState
+} from './plugin_commands.ts';
+import {
+	getHkeyCondition,
+	installCommunityPlugin,
+	openGitHubRepo
+} from './modal_components.ts';
 import { translation } from './translate.ts';
+import { TargetPlatform } from './types/variables.ts';
 
 /** Modal showing a short description of an installed plugin (name, version, author, description). */
 export class DescriptionModal extends Modal {
@@ -68,18 +104,711 @@ export class DescriptionModal extends Modal {
 	}
 }
 
+/** Confirms a switch command was added and explains where to use or remove it. */
+export class PluginCommandAddedModal extends Modal {
+	constructor(
+		app: App,
+		public commandName: string
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.setTitle('Plugin switch command added');
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.createEl('p', {
+			text: 'This command enables or disables the plugin from Obsidian’s Command Palette.'
+		});
+		contentEl.createEl('p', { text: 'Search for this command in the Command Palette:' });
+		contentEl.createEl('p').createEl('code', { text: this.commandName });
+		contentEl.createEl('p', {
+			text: 'Remove it later from Quick Plugin Switcher → More actions (⋮) → Manage Command Palette switch commands, or directly from this plugin’s context menu.'
+		});
+		new Setting(contentEl).addButton((button) =>
+			button
+				.setButtonText('OK')
+				.setCta()
+				.onClick(() => this.close())
+		);
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+/** Adds or removes installed-plugin toggle commands from Obsidian's command palette. */
+export class PluginCommandsModal extends Modal {
+	private selectedPluginId = '';
+
+	constructor(
+		app: App,
+		public plugin: QuickPluginSwitcher
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.setTitle('Plugin switch commands');
+		this.renderCommands();
+	}
+
+	private renderCommands(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		const installedPlugins = Object.values(this.plugin.settings.installed).sort(
+			(a, b) => a.name.localeCompare(b.name)
+		);
+		this.selectedPluginId = '';
+
+		contentEl.createEl('p', {
+			text: 'A switch command lets you enable or disable an installed plugin directly from Obsidian’s Command Palette.'
+		});
+		contentEl.createEl('p', {
+			text: 'Choose any installed plugin below and press +. You can also add or remove its switch command from that plugin’s context menu in the main Quick Plugin Switcher window.'
+		});
+
+		const selectedPlugin = (): PluginInstalled | undefined =>
+			installedPlugins.find((pluginItem) => pluginItem.id === this.selectedPluginId);
+		const targetMismatch = (pluginItem: PluginInstalled | undefined): boolean =>
+			Boolean(
+				pluginItem &&
+				((Platform.isDesktop && pluginItem.target === TargetPlatform.Mobile) ||
+					(Platform.isMobile && pluginItem.target === TargetPlatform.Desktop))
+			);
+		const canAddSelectedPlugin = (): boolean => {
+			const pluginItem = selectedPlugin();
+			return Boolean(
+				Platform.isDesktop &&
+				pluginItem &&
+				!pluginItem.commandified &&
+				!targetMismatch(pluginItem)
+			);
+		};
+
+		let addButton: ButtonComponent | undefined;
+		const updateAddButton = (): void => {
+			const currentPlugin = selectedPlugin();
+			addButton?.setDisabled(!canAddSelectedPlugin());
+			addButton?.setTooltip(
+				!Platform.isDesktop
+					? 'Adding switch commands is available on desktop.'
+					: currentPlugin?.commandified
+						? 'This plugin already has a switch command.'
+						: targetMismatch(currentPlugin)
+							? 'This plugin is targeted to a different platform.'
+							: 'Add this plugin’s switch command to Obsidian’s Command Palette.'
+			);
+		};
+		const formatPluginLabel = (pluginItem: PluginInstalled): string =>
+			`${pluginItem.name} (${pluginItem.id})`;
+
+		const addSetting = new Setting(contentEl)
+			.setName('Add a switch command')
+			.setDesc('The command appears in the palette as “Quick Plugin Switcher: ⇔ switch [plugin name]”.');
+		addSetting.addButton((button) => {
+			addButton = button
+				.setIcon('plus')
+				.setTooltip('Add this plugin’s switch command to Obsidian’s Command Palette')
+				.setDisabled(true)
+				.onClick(async () => {
+					const pluginItem = selectedPlugin();
+					if (!pluginItem || !canAddSelectedPlugin()) return;
+					try {
+						await setPluginCommandifiedState(this.plugin, pluginItem, true);
+						new Notice(
+							`${getCommandPaletteName(this.plugin, pluginItem)} added to Obsidian’s Command Palette.`,
+							3500
+						);
+					} catch (error: unknown) {
+						const message = error instanceof Error ? error.message : String(error);
+						new Notice(`Failed to add plugin switch command: ${message}`, 5000);
+					}
+					this.renderCommands();
+				});
+		});
+		addSetting.addText((text) => {
+			text
+				.setPlaceholder(
+					installedPlugins.length
+						? 'Search plugin by name or id...'
+						: 'No installed plugins'
+				)
+				.setValue('')
+				.setDisabled(installedPlugins.length === 0)
+				.onChange((value) => {
+					const trimmed = value.trim();
+					const exactMatch = installedPlugins.find(
+						(pluginItem) =>
+							formatPluginLabel(pluginItem) === trimmed ||
+							pluginItem.id === trimmed ||
+							pluginItem.name === trimmed
+					);
+					this.selectedPluginId = exactMatch?.id ?? '';
+					updateAddButton();
+				});
+
+			if (installedPlugins.length) {
+				new PluginSuggest(this.app, text.inputEl, installedPlugins, (pluginItem) => {
+					this.selectedPluginId = pluginItem.id;
+					updateAddButton();
+				});
+			}
+
+			// Enter adds the currently selected plugin's switch command.
+			text.inputEl.addEventListener('keydown', (event: KeyboardEvent) => {
+				if (event.key === 'Enter' && canAddSelectedPlugin()) {
+					event.preventDefault();
+					addButton?.buttonEl.click();
+				}
+			});
+		});
+		updateAddButton();
+
+		if (!Platform.isDesktop) {
+			contentEl.createEl('p', {
+				text: 'Adding switch commands is available on desktop. Existing commands can still be removed here.'
+			});
+		}
+
+		contentEl.createEl('h3', { text: 'Commands in the Command Palette' });
+		const commandifiedPlugins = installedPlugins.filter(
+			(pluginItem) => pluginItem.commandified
+		);
+		if (!commandifiedPlugins.length) {
+			contentEl.createEl('p', {
+				text: 'No switch commands have been added yet. Use + above or the plugin’s context menu in the main window.'
+			});
+			return;
+		}
+
+		for (const pluginItem of commandifiedPlugins) {
+			const commandName = getCommandPaletteName(this.plugin, pluginItem);
+			new Setting(contentEl)
+				.setName(pluginItem.name)
+				.setDesc(`${commandName} — enables or disables this plugin.`)
+				.addExtraButton((button) =>
+					button
+						.setIcon('trash')
+						.setTooltip('Remove switch command from Obsidian’s Command Palette')
+						.onClick(async () => {
+							try {
+								await setPluginCommandifiedState(
+									this.plugin,
+									pluginItem,
+									false
+								);
+							} catch (error: unknown) {
+								const message =
+									error instanceof Error ? error.message : String(error);
+								new Notice(`Failed to remove plugin switch command: ${message}`, 5000);
+							} finally {
+								this.renderCommands();
+							}
+						})
+				);
+		}
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+/** Installs a plugin from a public GitHub repository that is not in the community catalog. */
+export class AddGitHubPluginModal extends Modal {
+	constructor(
+		app: App,
+		public plugin: QuickPluginSwitcher,
+		public onInstalled?: () => Promise<void>
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.setTitle('Install unofficial plugin from GitHub');
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.createEl('p', {
+			text: 'Install a plugin from a public GitHub repository, even if it is not listed in Obsidian Community Plugins. QPS will keep the repository for update checks.'
+		});
+		contentEl.createEl('p', {
+			text: 'Enter a repository URL, or provide the GitHub publisher and repository name.'
+		});
+
+		let repositoryAddress = '';
+		let publisher = '';
+		let pluginName = '';
+		let useReleaseZip = false;
+
+		new Setting(contentEl)
+			.setName('Repository URL')
+			.setDesc('For example: https://github.com/publisher/plugin')
+			.addText((text) => {
+				text.setPlaceholder('https://github.com/owner/repository or owner/repository');
+				text.onChange((value) => (repositoryAddress = value));
+			});
+
+		contentEl.createEl('p', { text: 'Or enter these separately:' });
+		new Setting(contentEl)
+			.setName('Publisher / GitHub owner')
+			.addText((text) => {
+				text.setPlaceholder('GitHub username or organization');
+				text.onChange((value) => (publisher = value));
+			});
+		new Setting(contentEl)
+			.setName('Plugin name / repository')
+			.setDesc('Use the repository name from GitHub.')
+			.addText((text) => {
+				text.setPlaceholder('repository-name');
+				text.onChange((value) => (pluginName = value));
+			});
+
+		contentEl.createEl('p', {
+			text: 'Only install plugins from sources you trust.'
+		});
+		new Setting(contentEl)
+			.setName('Advanced mode: install the release ZIP')
+			.setDesc(
+				'Downloads the latest release ZIP, checks for the matching plugin manifest, and extracts the files into the plugin folder. Future updates will also use the ZIP; the separate release manifest remains the version source.'
+			)
+			.addToggle((toggle) =>
+				toggle.setValue(false).onChange((value) => (useReleaseZip = value))
+			);
+		contentEl.createEl('p', {
+				text: 'This mode is reserved for users who know what they are doing. It can execute additional code and overwrite plugin files; use it only with releases you trust.',
+				cls: 'qps-advanced-install-warning'
+			});
+		new Setting(contentEl).addButton((button) => {
+			button
+				.setButtonText('Install plugin')
+				.setCta()
+				.onClick(async () => {
+					button.setDisabled(true).setButtonText('Installing…');
+					try {
+						await this.installFromRepository(
+							repositoryAddress,
+							publisher,
+							pluginName,
+							useReleaseZip
+						);
+					} finally {
+						button.setDisabled(false).setButtonText('Install plugin');
+					}
+				});
+		});
+	}
+
+	private async installFromRepository(
+		repositoryAddress: string,
+		publisher: string,
+		pluginName: string,
+		useReleaseZip: boolean
+	): Promise<void> {
+		const repository = normalizeGitHubRepository(
+			repositoryAddress.trim() || `${publisher.trim()}/${pluginName.trim()}`
+		);
+		if (!repository) {
+			new Notice('Enter a GitHub repository URL, or both a publisher and repository name.', 4000);
+			return;
+		}
+
+		const manifestResult = await fetchGitHubJson(
+			`https://raw.githubusercontent.com/${repository}/HEAD/manifest.json`
+		);
+		if (manifestResult.kind !== 'success') {
+			new Notice(
+				formatGitHubRequestFailure(
+					manifestResult,
+					`Could not fetch the manifest from ${repository}.`
+				),
+				5000
+			);
+			return;
+		}
+
+		const branchManifest = manifestResult.data;
+		if (!isPluginManifest(branchManifest)) {
+			new Notice(`No valid Obsidian manifest.json found in ${repository}.`, 5000);
+			return;
+		}
+
+		// If the plugin is already installed, link its unofficial GitHub repository for updates.
+		let replacingInstalled = false;
+		const installedManifest = this.app.plugins.manifests[branchManifest.id];
+		if (installedManifest) {
+			if (
+				isInstalledDevelopmentPlugin(
+					this.app,
+					branchManifest.id,
+					this.plugin.settings
+				)
+			) {
+				new Notice(
+					`${branchManifest.name} is a local development plugin; GitHub repository and release ZIP settings were not saved.`,
+					5000
+				);
+				return;
+			}
+			const officialRepo = this.plugin.settings.commPlugins[branchManifest.id]?.repo;
+			const normalizedOfficialRepo = officialRepo
+				? normalizeGitHubRepository(officialRepo)
+				: null;
+			if (normalizedOfficialRepo === repository) {
+				new Notice(`${branchManifest.name} is already installed.`, 3500);
+				return;
+			}
+			const installedAuthor = (installedManifest.author ?? '').trim().toLowerCase();
+			const incomingAuthor = (branchManifest.author ?? '').trim().toLowerCase();
+			if (installedAuthor !== incomingAuthor) {
+				const replace = await confirm(
+					this.app,
+					`Already installed with a different author (${installedManifest.author || 'unknown'} → ${branchManifest.author || 'unknown'}). Overwrite it?`,
+					380,
+					undefined,
+					{ destructive: true }
+				);
+				if (!replace) {
+					new Notice(
+						`Installation cancelled. Change the plugin ID in manifest.json since "${branchManifest.id}" is already used by another author.`,
+						5500
+					);
+					return;
+				}
+				// User confirmed replacement: fall through to download and install the new repository.
+				replacingInstalled = true;
+			} else {
+				this.plugin.settings.unofficialPluginRepos[branchManifest.id] = repository;
+				this.plugin.settings.unofficialPluginZipMode ??= {};
+				if (useReleaseZip) {
+					this.plugin.settings.unofficialPluginZipMode[branchManifest.id] = true;
+				} else {
+					delete this.plugin.settings.unofficialPluginZipMode[branchManifest.id];
+				}
+				await this.plugin.saveSettings();
+				this.close();
+				try {
+					await this.onInstalled?.();
+				} catch (error: unknown) {
+					console.error('Failed to refresh the installed-plugins window:', error);
+				}
+				new Notice(
+					`${branchManifest.name} is already installed. Linked GitHub repository ${repository} for updates.`,
+					4500
+				);
+				return;
+			}
+		}
+
+		// Prevent duplicate display names with another already-installed plugin (different ID).
+		const incomingName = branchManifest.name.trim().toLowerCase();
+		const nameCollision = Object.values(this.app.plugins.manifests).find(
+			(other) =>
+				other.id !== branchManifest.id &&
+				other.name.trim().toLowerCase() === incomingName
+		);
+		if (nameCollision) {
+			const otherAuthor = nameCollision.author || 'unknown';
+			console.warn(
+				`Quick Plugin Switcher: existing plugin with same name "${nameCollision.name}" (id: "${nameCollision.id}", author: "${otherAuthor}"). Change the unofficial plugin's name in manifest.json.`
+			);
+			new Notice(
+				`Name already used by another plugin (${otherAuthor}). Change the plugin name in manifest.json (see console).`,
+				5000
+			);
+			return;
+		}
+
+		if (isDevelopmentPluginFolderOnDisk(this.app, branchManifest.id)) {
+			new Notice(
+				`Cannot install ${branchManifest.name}: a local development folder already exists on disk for ${branchManifest.id}.`,
+				5000
+			);
+			return;
+		}
+
+		let manifest = branchManifest;
+		let releaseTag: string | undefined;
+		let archiveFiles: ReturnType<typeof preparePluginReleaseArchive> | undefined;
+		if (useReleaseZip) {
+			const releaseResult = await getLatestPluginReleaseForRepository(
+				repository,
+				branchManifest.id
+			);
+			if (releaseResult.kind !== 'success') {
+				new Notice(formatPluginReleaseFailure(releaseResult, branchManifest.id), 5000);
+				return;
+			}
+
+			const release = releaseResult.data;
+			const zipAsset = getPluginReleaseZipAsset(release);
+			if (!zipAsset) {
+				new Notice(
+					`No unambiguous .zip asset was found in the latest release of ${repository}.`,
+					5000
+				);
+				return;
+			}
+			if (!isGitHubReleaseAssetUrl(zipAsset.browserDownloadUrl)) {
+				new Notice('The release ZIP URL is not a trusted GitHub download URL.', 5000);
+				return;
+			}
+			if (zipAsset.size !== undefined && zipAsset.size > MAX_RELEASE_ZIP_SIZE) {
+				new Notice('The release ZIP exceeds the 100 MB safety limit.', 5000);
+				return;
+			}
+
+			const zipResult = await fetchGitHubBinary(zipAsset.browserDownloadUrl);
+			if (zipResult.kind !== 'success') {
+				new Notice(
+					formatGitHubRequestFailure(zipResult, `Could not download ${zipAsset.name}.`),
+					5000
+				);
+				return;
+			}
+			try {
+				archiveFiles = preparePluginReleaseArchive(zipResult.data, release.manifest);
+			} catch (error: unknown) {
+				const message = error instanceof Error ? error.message : String(error);
+				new Notice(`Could not use ${zipAsset.name}: ${message}`, 5000);
+				return;
+			}
+			manifest = release.manifest;
+			releaseTag = release.tagName;
+		}
+
+		const targetPluginFolder = getPluginFolderPath(this.app, manifest.id);
+		const pluginFolderExistedBeforeInstall = targetPluginFolder
+			? await this.app.vault.adapter.exists(targetPluginFolder)
+			: true;
+
+		const archiveFilesToInstall = archiveFiles;
+		const installer = archiveFilesToInstall
+			? async () => {
+					await extractPluginReleaseArchive(this.app, manifest, archiveFilesToInstall);
+					await this.app.plugins.loadManifests();
+				}
+			: undefined;
+
+		try {
+			const installed = await installPluginFromRepository(
+				{ app: this.app, plugin: this.plugin },
+				repository,
+				manifest,
+				'unofficial',
+				{ releaseTag, useReleaseZip, installer, allowReplace: replacingInstalled }
+			);
+			if (!installed) {
+				new Notice(`${manifest.name} is already installed.`, 3500);
+				return;
+			}
+		} catch (error: unknown) {
+			if (useReleaseZip) {
+				try {
+					if (this.app.plugins.manifests[manifest.id]) {
+						if (!pluginFolderExistedBeforeInstall) {
+							await uninstallPluginAndClearSource(
+								{ app: this.app, plugin: this.plugin },
+								manifest.id,
+								{ allowDevelopment: true }
+							);
+						}
+					} else {
+						await removePluginFolderAfterFailedZipInstall(
+							this.app,
+							manifest,
+							pluginFolderExistedBeforeInstall
+						);
+					}
+				} catch (rollbackError: unknown) {
+					console.error('Could not roll back the failed ZIP installation:', rollbackError);
+				}
+			}
+			const message = error instanceof Error ? error.message : String(error);
+			new Notice(`Failed to install ${manifest.name}: ${message}`, 5000);
+			return;
+		}
+
+		this.close();
+		try {
+			await this.onInstalled?.();
+		} catch (error: unknown) {
+			console.error('Failed to refresh the installed-plugins window:', error);
+		}
+		new Notice(
+			useReleaseZip
+				? `${manifest.name} installed from the GitHub release ZIP.`
+				: `${manifest.name} installed from GitHub.`,
+			3500
+		);
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+/** Configures or clears the GitHub repository used for an installed unofficial plugin. */
+export class ConfigureGitHubRepoModal extends Modal {
+	constructor(
+		app: App,
+		public plugin: QuickPluginSwitcher,
+		public pluginItem: PluginInstalled,
+		public onUpdated?: () => Promise<void>
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.setTitle('Configure GitHub repository');
+		const { contentEl } = this;
+		contentEl.empty();
+
+		const { pluginItem } = this;
+		const existingRepo = this.plugin.settings.unofficialPluginRepos[pluginItem.id] ?? '';
+		let repositoryInput = existingRepo;
+		let useReleaseZip =
+			this.plugin.settings.unofficialPluginZipMode?.[pluginItem.id] === true;
+
+		contentEl.createEl('p', {
+			text: `Configure the public GitHub repository used to check and install updates for ${pluginItem.name} (${pluginItem.id}).`
+		});
+
+		const manifest = this.app.plugins.manifests[pluginItem.id] ?? pluginItem;
+		const repoDesc = manifest.authorUrl
+			? `Example: https://github.com/owner/repository (manifest authorUrl: ${manifest.authorUrl})`
+			: 'Example: https://github.com/owner/repository or owner/repository';
+
+		new Setting(contentEl)
+			.setName('Repository URL')
+			.setDesc(repoDesc)
+			.addText((text) => {
+				text.setPlaceholder('https://github.com/owner/repository')
+					.setValue(existingRepo)
+					.onChange((value) => {
+						repositoryInput = value;
+					});
+			});
+
+		new Setting(contentEl)
+			.setName('Advanced mode: update via release ZIP')
+			.setDesc(
+				'Downloads and extracts the latest release ZIP archive instead of standard release files. Only enable for releases you trust.'
+			)
+			.addToggle((toggle) => {
+				toggle.setValue(useReleaseZip).onChange((value) => {
+					useReleaseZip = value;
+				});
+			});
+
+		const actionSetting = new Setting(contentEl);
+		if (existingRepo) {
+			actionSetting.addButton((button) => {
+				button
+					.setButtonText('Clear')
+					.setWarning()
+					.onClick(async () => {
+						delete this.plugin.settings.unofficialPluginRepos[pluginItem.id];
+						if (this.plugin.settings.unofficialPluginZipMode) {
+							delete this.plugin.settings.unofficialPluginZipMode[pluginItem.id];
+						}
+						pluginItem.toUpdate = false;
+						await this.plugin.saveSettings();
+						this.close();
+						try {
+							await this.onUpdated?.();
+						} catch (error: unknown) {
+							console.error('Failed to refresh the installed-plugins window:', error);
+						}
+						new Notice(
+							`Removed configured GitHub repository for ${pluginItem.name}.`,
+							3500
+						);
+					});
+			});
+		}
+
+		actionSetting.addButton((button) => {
+			button
+				.setButtonText('Save & verify')
+				.setCta()
+				.onClick(async () => {
+					button.setDisabled(true).setButtonText('Verifying…');
+					try {
+						const verification = await verifyGitHubRepositoryForPlugin(
+							repositoryInput,
+							pluginItem.id
+						);
+						if (verification.kind === 'wrong-plugin') {
+							new Notice(
+								`That repository belongs to ${verification.foundName} (${verification.foundId}), not ${pluginItem.id}.`,
+								5000
+							);
+							return;
+						}
+						if (verification.kind !== 'success') {
+							new Notice(verification.message, 5000);
+							return;
+						}
+
+						this.plugin.settings.unofficialPluginRepos[pluginItem.id] =
+							verification.repository;
+						this.plugin.settings.unofficialPluginZipMode ??= {};
+						if (useReleaseZip) {
+							this.plugin.settings.unofficialPluginZipMode[pluginItem.id] = true;
+						} else {
+							delete this.plugin.settings.unofficialPluginZipMode[pluginItem.id];
+						}
+						await this.plugin.saveSettings();
+						this.close();
+						try {
+							await this.onUpdated?.();
+						} catch (error: unknown) {
+							console.error('Failed to refresh the installed-plugins window:', error);
+						}
+						new Notice(
+							`Saved GitHub repository ${verification.repository} for ${pluginItem.name}.`,
+							3500
+						);
+					} finally {
+						button.setDisabled(false).setButtonText('Save & verify');
+					}
+				});
+		});
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
 type ConfirmCallback = (confirmed: boolean) => void;
+
+export interface ConfirmModalOptions {
+	destructive?: boolean;
+}
 
 /** Generic confirmation modal with a checkmark/cross button pair. */
 class ConfirmModal extends Modal {
+	private resolved = false;
+	private focusTimer?: ReturnType<typeof setTimeout>;
+
 	constructor(
 		app: App,
 		public message: string,
 		public callback: ConfirmCallback,
 		public width?: number,
-		public height?: number
+		public height?: number,
+		public options: ConfirmModalOptions = {}
 	) {
 		super(app);
+	}
+
+	private resolveChoice(confirmed: boolean): void {
+		if (this.resolved) return;
+		this.resolved = true;
+		this.callback(confirmed);
 	}
 
 	onOpen(): void {
@@ -95,26 +824,59 @@ class ConfirmModal extends Modal {
 
 		contentEl.createEl('p').setText(this.message);
 
-		new Setting(this.contentEl)
-			.addButton((b) => {
-				b.setIcon('checkmark')
-					.setCta()
-					.onClick(() => {
-						this.callback(true);
-						this.close();
-					});
-			})
-			.addExtraButton((b) =>
-				b.setIcon('cross').onClick(() => {
-					this.callback(false);
-					this.close();
+		if (this.options.destructive) {
+			let cancelButtonEl: HTMLButtonElement | undefined;
+			new Setting(this.contentEl)
+				.addButton((b) => {
+					b.setIcon('cross')
+						.setTooltip('Cancel')
+						.onClick(() => {
+							this.resolveChoice(false);
+							this.close();
+						});
+					cancelButtonEl = b.buttonEl;
 				})
-			);
+				.addButton((b) => {
+					b.setIcon('checkmark')
+						.setTooltip('Confirm')
+						.setWarning()
+						.onClick(() => {
+							this.resolveChoice(true);
+							this.close();
+						});
+				});
+			// Keep focus on Cancel so pressing Enter never triggers a destructive action by default.
+			cancelButtonEl?.focus();
+			this.focusTimer = setTimeout(() => {
+				cancelButtonEl?.focus();
+			}, 0);
+		} else {
+			new Setting(this.contentEl)
+				.addButton((b) => {
+					b.setIcon('checkmark')
+						.setCta()
+						.onClick(() => {
+							this.resolveChoice(true);
+							this.close();
+						});
+				})
+				.addExtraButton((b) =>
+					b.setIcon('cross').onClick(() => {
+						this.resolveChoice(false);
+						this.close();
+					})
+				);
+		}
 	}
 
 	onClose(): void {
+		if (this.focusTimer !== undefined) {
+			clearTimeout(this.focusTimer);
+			this.focusTimer = undefined;
+		}
 		const { contentEl } = this;
 		contentEl.empty();
+		this.resolveChoice(false);
 	}
 }
 
@@ -123,7 +885,8 @@ async function openConfirmModal(
 	app: App,
 	message: string,
 	width?: number,
-	height?: number
+	height?: number,
+	options?: ConfirmModalOptions
 ): Promise<boolean> {
 	return await new Promise((resolve) => {
 		new ConfirmModal(
@@ -133,7 +896,8 @@ async function openConfirmModal(
 				resolve(confirmed);
 			},
 			width ?? undefined,
-			height ?? undefined
+			height ?? undefined,
+			options
 		).open();
 	});
 }
@@ -143,19 +907,53 @@ export async function confirm(
 	app: App,
 	message: string,
 	width?: number,
-	height?: number
+	height?: number,
+	options?: ConfirmModalOptions
 ): Promise<boolean> {
 	return await openConfirmModal(
 		app,
 		message,
 		width ?? undefined,
-		height ?? undefined
+		height ?? undefined,
+		options
 	);
+}
+
+export interface DevelopmentPluginSummary {
+	id: string;
+	name: string;
+}
+
+/**
+ * Prompts for explicit confirmation before uninstalling one or more local development plugins.
+ * Returns true immediately when none of the target plugins are development plugins.
+ */
+export async function confirmDevelopmentPluginUninstall(
+	app: App,
+	plugins: readonly DevelopmentPluginSummary[],
+	options: {
+		hasOtherPluginsInGroup?: boolean;
+		settings: ZipModeSettings;
+	}
+): Promise<boolean> {
+	const devPlugins = plugins.filter((plugin) =>
+		isInstalledDevelopmentPlugin(app, plugin.id, options.settings)
+	);
+	if (devPlugins.length === 0) return true;
+
+	const isSingle = devPlugins.length === 1;
+	const isGroup = !isSingle || Boolean(options.hasOtherPluginsInGroup);
+	const message =
+		isSingle && !isGroup
+			? `Warning: "${devPlugins[0].name}" is a local development plugin (its folder contains .git, package.json, or node_modules). Uninstalling it will permanently delete the entire plugin folder and any unpushed work will be lost. Continue?`
+			: `Warning: The following ${isSingle ? 'plugin' : 'plugins'} in this group ${isSingle ? 'is a local development plugin' : 'are local development plugins'} (folder contains .git, package.json, or node_modules): ${devPlugins.map((plugin) => plugin.name).join(', ')}. Uninstalling ${isSingle ? 'it' : 'them'} will permanently delete ${isSingle ? 'its folder' : 'their folders'} and any unpushed work will be lost. ${options.hasOtherPluginsInGroup ? `Confirm to uninstall ${isSingle ? 'it' : 'them'} too, or cancel to skip ${isSingle ? 'it' : 'them'} and uninstall only the other plugins.` : 'Continue?'}`;
+
+	return confirm(app, message, 480, undefined, { destructive: true });
 }
 
 /**
  * Modal that fetches and renders the README of a community plugin from GitHub.
- * Also provides action buttons (install/enable/disable/uninstall) and keyboard shortcuts.
+ * Also provides installation, settings, hotkeys, notes, and uninstall actions.
  */
 export class ReadMeModal extends Modal {
 	comp: Component;
@@ -176,10 +974,10 @@ export class ReadMeModal extends Modal {
 		this.comp = new Component();
 		this.comp.load();
 		// Register once: onOpen can be called multiple times after install/enable/disable actions.
-		this.modalEl.addEventListener('mousemove', (event) => {
+		this.comp.registerDomEvent(this.modalEl, 'mousemove', (event) => {
 			this.mousePosition = { x: event.clientX, y: event.clientY };
 		});
-		this.modalEl.addEventListener('contextmenu', (event) => {
+		this.comp.registerDomEvent(this.modalEl, 'contextmenu', (event) => {
 			event.preventDefault();
 			const selectedContent = getSelectedContent();
 			if (selectedContent) {
@@ -239,45 +1037,31 @@ export class ReadMeModal extends Modal {
 			await openGitHubRepo(e, this.modal, pluginItem);
 		});
 
-		const isQPS = id === 'quick-plugin-switcher';
+		const isQPS = id === SELF_PLUGIN_ID;
 
-		// not installed: show Install / installed: show enable, disable, uninstall...
+		// Community plugins are installed here; switching is handled in the installed-plugins window.
 		const divButtons = contentEl.createDiv({ cls: 'read-me-buttons' });
 		if (!isInstalled(this.app, id)) {
-			new ButtonComponent(divButtons)
-				.setButtonText('Install')
-				.setCta()
-				.onClick(async () => {
-					const manifest = await getManifest(this.modal, id);
-					if (!manifest) {
-						new Notice(`Manifest ${id} not found`, 2500);
-						return;
-					}
-					const lastVersion = manifest.version;
-					await this.app.plugins.installPlugin(
-						pluginItem.repo,
-						lastVersion ?? '',
-						manifest
+			for (const enable of [true, false]) {
+				const button = new ButtonComponent(divButtons).setButtonText(
+					enable ? 'Install & enable' : 'Install'
+				);
+				if (enable) button.setCta();
+				button.onClick(async () => {
+					const installed = await installCommunityPlugin(
+						this.modal,
+						pluginItem,
+						enable
 					);
-					new Notice(`${pluginItem.name} installed`, 2500);
+					if (!installed) return;
 					await this.onOpen();
-					// refresh the modal buttons to reflect the new state
+					// Refresh the modal buttons to reflect the new state.
 					await reOpenModal(this.modal);
 				});
+			}
 		} else {
-			// installed but disabled: only show Enable
-			if (!isEnabled(this.modal, pluginItem.id)) {
-				new ButtonComponent(divButtons)
-					.setButtonText('Enable')
-					.onClick(async () => {
-						await this.modal.app.plugins.enablePluginAndSave(pluginItem.id);
-						await this.onOpen();
-						this.modal.plugin.installedUpdate();
-						new Notice(`${pluginItem.name} enabled`, 2500);
-						await reOpenModal(this.modal);
-					});
-			} else {
-				// installed and enabled: show Options if it has a settings tab
+			if (isEnabled(this.modal, pluginItem.id)) {
+				// Installed and enabled: show Options if it has a settings tab.
 				const pluginSettings = this.modal.app.setting.openTabById(pluginItem.id);
 				if (pluginSettings) {
 					new ButtonComponent(divButtons)
@@ -287,7 +1071,7 @@ export class ReadMeModal extends Modal {
 						});
 				}
 
-				// show Hotkeys button only if the plugin has registered commands
+				// Show Hotkeys only if the plugin has registered commands.
 				const condition = await getHkeyCondition(this.modal, pluginItem);
 				if (condition) {
 					new ButtonComponent(divButtons)
@@ -296,15 +1080,6 @@ export class ReadMeModal extends Modal {
 							await showHotkeysFor(this.modal, pluginItem);
 						});
 				}
-				new ButtonComponent(divButtons)
-					.setButtonText('Disable')
-					.setDisabled(isQPS)
-					.onClick(async () => {
-						await this.modal.app.plugins.disablePluginAndSave(pluginItem.id);
-						await this.onOpen();
-						new Notice(`${pluginItem.name} disabled`, 2500);
-						await reOpenModal(this.modal);
-					});
 			}
 			// Uninstall always available for installed plugins (except QPS itself)
 			new ButtonComponent(divButtons)
@@ -312,7 +1087,18 @@ export class ReadMeModal extends Modal {
 				.setDisabled(isQPS)
 				.onClick(async () => {
 					try {
-						await this.modal.app.plugins.uninstallPlugin(pluginItem.id);
+						const confirmed = await confirmDevelopmentPluginUninstall(
+							this.app,
+							[{ id: pluginItem.id, name: pluginItem.name }],
+							{ settings: this.modal.plugin.settings }
+						);
+						if (!confirmed) return;
+						const uninstalled = await uninstallPluginAndClearSource(
+							this.modal,
+							pluginItem.id,
+							{ allowDevelopment: true }
+						);
+						if (!uninstalled) return;
 						await this.onOpen();
 						new Notice(`${pluginItem.name} uninstalled`, 2500);
 						await reOpenModal(this.modal);
@@ -354,18 +1140,14 @@ export class ReadMeModal extends Modal {
 
 		const div = contentEl.createDiv({ cls: 'qps-read-me' });
 
-		const data = (await getReadMe(pluginItem)) as GitHubFileResponse | null;
+		const content = await getReadMe(pluginItem);
 
-		if (!data) {
+		if (!content) {
 			return;
 		}
-		const decoder = new TextDecoder('utf-8');
-		// GitHub API returns file content as base64, decode to bytes then to UTF-8 string
-		const content = decoder.decode(base64ToUint8Array(data.content));
 		const updatedContent = modifyGitHubLinks(content, pluginItem);
 
 		await MarkdownRenderer.render(this.app, updatedContent, div, '/', this.comp);
-
 	}
 
 	onClose(): void {

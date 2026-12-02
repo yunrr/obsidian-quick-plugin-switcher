@@ -1,7 +1,13 @@
+import { Platform } from 'obsidian';
 import type { CommandsCommandsRecord } from 'obsidian-typings';
 import type { CPModal } from './community-plugins_modal.ts';
 import type QuickPluginSwitcher from './main.ts';
 import type { QPSModal } from './main_modal.ts';
+
+/** Adds keyboard hints to menu titles on desktop only. */
+export function withHint(title: string, hint: string): string {
+	return Platform.isDesktop ? `${title} (${hint})` : title;
+}
 
 export function isEnabled(
 	modal: QuickPluginSwitcher | CPModal | QPSModal,
@@ -50,22 +56,40 @@ export function calculateTimeElapsed(datePasted: Date): string {
 		return 'Invalid date';
 	}
 	const delta = Math.abs(new Date().getTime() - datePasted.getTime()) / 1000;
-	const ranges = [
-		{ label: 'year', seconds: 86400 * 365 },
-		{ label: 'month', seconds: 86400 * 30 },
-		{ label: 'day', seconds: 86400 },
-		{ label: 'hour', seconds: 3600 },
-		{ label: 'minute', seconds: 60 }
-	];
 
-	for (const range of ranges) {
-		const value = Math.floor(delta / range.seconds);
-		if (value >= 2) {
-			return `${value} ${range.label}s ago`;
-		}
-		if (value === 1) {
-			return `1 ${range.label} ago`;
-		}
+	const years = Math.floor(delta / (86400 * 365));
+	if (years >= 2) {
+		return `${years} years ago`;
+	} else if (years === 1) {
+		return '1 year ago';
+	}
+
+	const months = Math.floor(delta / (86400 * 30));
+	if (months >= 2) {
+		return `${months} months ago`;
+	} else if (months === 1) {
+		return '1 month ago';
+	}
+
+	const days = Math.floor(delta / 86400);
+	if (days >= 2) {
+		return `${days} days ago`;
+	} else if (days === 1) {
+		return '1 day ago';
+	}
+
+	const hours = Math.floor(delta / 3600) % 24;
+	if (hours >= 2) {
+		return `${hours} hours ago`;
+	} else if (hours === 1) {
+		return '1 hour ago';
+	}
+
+	const minutes = Math.floor(delta / 60) % 60;
+	if (minutes >= 2) {
+		return `${minutes} minutes ago`;
+	} else if (minutes === 1) {
+		return '1 minute ago';
 	}
 
 	return 'seconds ago';
@@ -84,9 +108,4 @@ export function hasKeyStartingWith(obj: CommandsCommandsRecord, prefix: string):
 export function getSelectedContent(): string | undefined {
 	const selection = window.getSelection();
 	return selection?.toString();
-}
-
-/** Decodes a base64 string into a Uint8Array. */
-export function base64ToUint8Array(base64: string): Uint8Array {
-	return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
 }

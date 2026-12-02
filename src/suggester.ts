@@ -1,9 +1,8 @@
-import { TFolder, AbstractInputSuggest } from 'obsidian';
+import type { App } from 'obsidian';
+import { AbstractInputSuggest, prepareFuzzySearch, TFolder } from 'obsidian';
 
 /** Autocomplete suggester for vault folder paths, used in the notes folder setting. */
 export class FolderSuggest extends AbstractInputSuggest<TFolder> {
-	textInputEl: HTMLInputElement;
-
 	protected getSuggestions(query: string): TFolder[] | Promise<TFolder[]> {
 		const result: TFolder[] = [];
 		query = query.toLocaleLowerCase();
@@ -22,9 +21,49 @@ export class FolderSuggest extends AbstractInputSuggest<TFolder> {
 		el.createEl('span', { text: value.path });
 	}
 
-	selectSuggestion(value: TFolder): void {
-		this.textInputEl.value = value.path;
-		this.textInputEl.trigger('input');
+	selectSuggestion(value: TFolder, evt: MouseEvent | KeyboardEvent): void {
+		this.setValue(value.path);
+		super.selectSuggestion(value, evt);
+		this.close();
+	}
+}
+
+/** Fuzzy autocomplete suggester for installed plugins, used in PluginCommandsModal. */
+export class PluginSuggest extends AbstractInputSuggest<PluginInstalled> {
+	constructor(
+		app: App,
+		inputEl: HTMLInputElement,
+		private readonly plugins: PluginInstalled[],
+		private readonly onPick: (pluginItem: PluginInstalled) => void
+	) {
+		super(app, inputEl);
+	}
+
+	protected getSuggestions(query: string): PluginInstalled[] {
+		const trimmed = query.trim();
+		if (!trimmed) {
+			return this.plugins;
+		}
+		const fuzzy = prepareFuzzySearch(trimmed);
+		const matches: Array<{ item: PluginInstalled; score: number }> = [];
+		for (const pluginItem of this.plugins) {
+			const match = fuzzy(`${pluginItem.name} (${pluginItem.id})`);
+			if (match) {
+				matches.push({ item: pluginItem, score: match.score });
+			}
+		}
+		matches.sort((a, b) => b.score - a.score);
+		return matches.map((entry) => entry.item);
+	}
+
+	renderSuggestion(value: PluginInstalled, el: HTMLElement): void {
+		el.createEl('span', { text: `${value.name} (${value.id})` });
+	}
+
+	selectSuggestion(value: PluginInstalled, evt: MouseEvent | KeyboardEvent): void {
+		this.setValue(`${value.name} (${value.id})`);
+		this.onPick(value);
+		super.selectSuggestion(value, evt);
 		this.close();
 	}
 }
