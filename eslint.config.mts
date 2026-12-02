@@ -7,7 +7,7 @@ import type {
 
 const configs: Linter.Config[] = [
   {
-    ignores: ["eslint.config.mts", "scripts/**"]
+    ignores: ["eslint.config.mts", "scripts/**", ".tmp/**", "_tmp/**", ".mcode-flow/**"]
   },
   {
     files: ["**/*.ts"],
