@@ -1,12 +1,41 @@
 import { Notice, Platform } from 'obsidian';
 import type { CPModal } from './community-plugins_modal.ts';
+import type { QPSModal } from './main_modal.ts';
 import { installAllPluginsInGroup } from './groups.ts';
-import { getInstalled, isDevelopmentFolder } from './modal_utils.ts';
+import {
+	getInstalled,
+	isCommunityPluginCatalogLoaded,
+	isDevelopmentFolder
+} from './modal_utils.ts';
 
-export async function installFromList(modal: CPModal, enable = false): Promise<void> {
+/** Import menus are also available before the community catalog has been loaded. */
+async function prepareImportCatalog(modal: QPSModal | CPModal): Promise<boolean> {
+	const plugin = modal.plugin;
+	if (plugin.isUnloading()) return false;
+	try {
+		await plugin.ensureCatalog();
+		if (plugin.isUnloading()) return false;
+		if (!isCommunityPluginCatalogLoaded(plugin.settings)) {
+			await plugin.exeAfterDelay(plugin.pluginsCommInfo.bind(plugin));
+		}
+		if (plugin.isUnloading()) return false;
+		if (isCommunityPluginCatalogLoaded(plugin.settings)) return true;
+	} catch (error: unknown) {
+		console.error('Could not prepare the community catalog for import:', error);
+		if (plugin.isUnloading()) return false;
+	}
+	new Notice('Community plugin catalog unavailable. Please connect to the internet and try again.', 5000);
+	return false;
+}
+
+export async function installFromList(
+	modal: QPSModal | CPModal,
+	enable = false
+): Promise<void> {
 	const pluginList = await getPluginListFromFile();
 
-	if (pluginList) {
+	if (pluginList?.length) {
+		if (!(await prepareImportCatalog(modal)) || modal.plugin.isUnloading()) return;
 		const plugins = Object.keys(modal.plugin.settings.commPlugins).filter((id) =>
 			pluginList.includes(id)
 		);
@@ -50,7 +79,10 @@ async function getPluginListFromFile(): Promise<string[] | null> {
 	return null;
 }
 
-export async function getPluginsList(modal: CPModal, _save = false): Promise<void> {
+export async function getPluginsList(
+	modal: QPSModal | CPModal,
+	_save = false
+): Promise<void> {
 	const installed = getInstalled(modal.app);
 
 	if (Platform.isDesktop) {
@@ -88,7 +120,7 @@ export async function getPluginsList(modal: CPModal, _save = false): Promise<voi
 }
 
 export async function installPluginFromOtherVault(
-	modal: CPModal,
+	modal: QPSModal | CPModal,
 	enable = false
 ): Promise<void> {
 	if (!Platform.isDesktop) {
@@ -162,6 +194,7 @@ export async function installPluginFromOtherVault(
 			return;
 		}
 
+		if (!(await prepareImportCatalog(modal)) || modal.plugin.isUnloading()) return;
 		const plugins = Object.keys(modal.plugin.settings.commPlugins).filter((id) => {
 			return installedPlugins.includes(id);
 		});
