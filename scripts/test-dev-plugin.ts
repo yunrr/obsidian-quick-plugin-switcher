@@ -21,6 +21,7 @@ interface MockModalState {
 	lastModal: { close: () => void } | null;
 	buttons: MockButtonRecord[];
 	extraButtons: MockButtonRecord[];
+	textInputs: Array<{ onChange?: (value: string) => void }>;
 	autoAction?: (state: MockModalState) => void;
 }
 
@@ -97,6 +98,7 @@ try {
 										}
 									};
 								}
+								setTitle() { return this; }
 								open() {
 									globalThis.__qpsTestModalState.openedCount++;
 									globalThis.__qpsTestModalState.buttons = [];
@@ -113,7 +115,9 @@ try {
 									this.onClose();
 								}
 							}
-							export class Setting {
+							export class FileSystemAdapter {}
+export class SuggestModal extends Modal {}
+export class Setting {
 								addButton(cb) {
 									const record = { isCta: false, isWarning: false, focused: false };
 									globalThis.__qpsTestModalState.buttons.push(record);
@@ -121,12 +125,22 @@ try {
 										buttonEl: {
 											focus() {
 												record.focused = true;
-											}
+											},
+											style: {}
 										},
 										setIcon(icon) { record.icon = icon; return button; },
 										setTooltip(tooltip) { record.tooltip = tooltip; return button; },
 										setCta() { record.isCta = true; return button; },
 										setWarning() { record.isWarning = true; return button; },
+										setButtonText(text) {
+											record.text = text;
+											globalThis.__qpsTestModalState.lastMessage = text;
+											return button;
+										},
+										setDisabled(disabled) {
+											record.disabled = disabled;
+											return button;
+										},
 										onClick(fn) { record.click = fn; return button; }
 									};
 									cb(button);
@@ -145,7 +159,18 @@ try {
 								}
 								setName() { return this; }
 								setDesc() { return this; }
-								addText() { return this; }
+								addText(cb) {
+									const record = { onChange: undefined };
+									const component = {
+										inputEl: {},
+										setPlaceholder() { return component; },
+										setValue() { return component; },
+										onChange(fn) { record.onChange = fn; return component; }
+									};
+									globalThis.__qpsTestModalState.textInputs.push(record);
+									if (cb) cb(component);
+									return this;
+								}
 								addToggle() { return this; }
 								addTextArea() { return this; }
 							}
@@ -188,7 +213,8 @@ try {
 		lastMessage: '',
 		lastModal: null,
 		buttons: [],
-		extraButtons: []
+		extraButtons: [],
+		textInputs: []
 	};
 
 	const checkedPaths: string[] = [];
@@ -373,6 +399,8 @@ try {
 
 	let readdZipDuringRefresh = true;
 	const fakePlugin = {
+		trackModal: () => true,
+		untrackModal: () => {},
 		settings: {
 			unofficialPluginRepos: {
 				'dev-git': 'owner/dev-git',
@@ -459,7 +487,7 @@ try {
 		await secondaryModals.confirmDevelopmentPluginUninstall(
 			fakeApp,
 			[{ id: 'normal-plugin', name: 'Normal Plugin' }],
-			{ settings: fakePlugin.settings }
+			{ settings: fakePlugin.settings, plugin: fakePlugin }
 		),
 		true
 	);
@@ -469,7 +497,7 @@ try {
 	const escapePromise = secondaryModals.confirmDevelopmentPluginUninstall(
 		fakeApp,
 		[{ id: 'dev-pkg', name: 'Dev Pkg Plugin' }],
-		{ settings: fakePlugin.settings }
+		{ settings: fakePlugin.settings, plugin: fakePlugin }
 	);
 	assert.equal(testGlobals.__qpsTestModalState.openedCount, 1);
 	assert.equal(testGlobals.__qpsTestModalState.buttons.length, 2);
@@ -522,6 +550,8 @@ try {
 			},
 			plugin: {
 				isUnloading: () => false,
+				trackModal: () => true,
+				untrackModal: () => {},
 				saveSettings: async () => {},
 				installedUpdate: async () => {},
 				getLength: () => {},
@@ -665,6 +695,9 @@ try {
 	// 5a. AddGitHubPluginModal refuses to link repo/ZIP for an already-installed dev plugin
 	{
 		const modalPlugin = {
+			isUnloading: () => false,
+			trackModal: () => true,
+			untrackModal: () => {},
 			settings: {
 				unofficialPluginRepos: {} as Record<string, string>,
 				unofficialPluginZipMode: {} as Record<string, boolean>,
@@ -713,6 +746,9 @@ try {
 			}
 		};
 		const modalPlugin = {
+			isUnloading: () => false,
+			trackModal: () => true,
+			untrackModal: () => {},
 			settings: {
 				unofficialPluginRepos: {} as Record<string, string>,
 				unofficialPluginZipMode: {} as Record<string, boolean>,
@@ -764,6 +800,9 @@ try {
 			}
 		};
 		const modalPlugin = {
+			isUnloading: () => false,
+			trackModal: () => true,
+			untrackModal: () => {},
 			settings: {
 				unofficialPluginRepos: {} as Record<string, string>,
 				unofficialPluginZipMode: {} as Record<string, boolean>,
@@ -813,6 +852,9 @@ try {
 			}
 		};
 		const modalPlugin = {
+			isUnloading: () => false,
+			trackModal: () => true,
+			untrackModal: () => {},
 			settings: {
 				unofficialPluginRepos: {} as Record<string, string>,
 				unofficialPluginZipMode: {} as Record<string, boolean>,
@@ -858,6 +900,375 @@ try {
 		false
 	);
 
+	// 6b. QPS never installs over itself, not even with allowReplace or a missing manifest entry.
+	{
+		// The running instance is installed under an alias, so the canonical id and the
+		// runtime id are two distinct identities; both must be refused.
+		const selfId = 'renamed-qps';
+		let installs = 0;
+		const selfApp = {
+			vault: { adapter: createAdapter() },
+			plugins: {
+				getPluginFolder: () => '.obsidian/plugins',
+				manifests: {} as Record<string, Record<string, unknown>>,
+				async installPlugin(): Promise<void> {
+					installs++;
+				},
+				async loadManifests(): Promise<void> {}
+			}
+		};
+		const selfPlugin = {
+			manifest: { id: selfId },
+			trackModal: () => true,
+			untrackModal: () => {},
+			settings: {
+				unofficialPluginRepos: {} as Record<string, string>,
+				unofficialPluginZipMode: {} as Record<string, boolean>,
+				commPlugins: {} as Record<string, unknown>,
+				installed: {} as Record<string, unknown>
+			},
+			isUnloading: () => false,
+			async saveSettings(): Promise<void> {},
+			async installedUpdate(): Promise<void> {}
+		};
+		for (const candidateId of [selfId, 'quick-plugin-switcher']) {
+			await assert.rejects(
+				() =>
+					modalUtils.installPluginFromRepository(
+						{ app: selfApp, plugin: selfPlugin },
+						'owner/self',
+						{
+							id: candidateId,
+							name: 'Self',
+							author: 'a',
+							version: '2.0.0',
+							minAppVersion: '1.0.0',
+							description: 'd'
+						},
+						'unofficial',
+						{ allowReplace: true }
+					),
+				/does not update itself/
+			);
+		}
+		assert.equal(installs, 0);
+
+		// A regular plugin still installs through the same entry point.
+		await modalUtils.installPluginFromRepository(
+			{ app: selfApp, plugin: selfPlugin },
+			'owner/other',
+			{
+				id: 'other-plugin',
+				name: 'Other',
+				author: 'a',
+				version: '1.0.0',
+				minAppVersion: '1.0.0',
+				description: 'd'
+			},
+			'community'
+		);
+		assert.equal(installs, 1);
+	}
+
+	// 6c. Group install skips QPS before asking GitHub for its manifest.
+	{
+		const requested: string[] = [];
+		const groupInstallApp = {
+			vault: { adapter: createAdapter() },
+			plugins: {
+				getPluginFolder: () => '.obsidian/plugins',
+				manifests: {} as Record<string, Record<string, unknown>>,
+				async installPlugin(): Promise<void> {
+					throw new Error('installPlugin must not run for the self plugin');
+				}
+			}
+		};
+		const groupInstallPlugin = {
+			manifest: { id: 'quick-plugin-switcher' },
+			isUnloading: () => false,
+			trackModal: () => true,
+			untrackModal: () => {},
+			saveSettings: async () => {},
+			installedUpdate: async () => {},
+			getLength: () => {},
+			settings: {
+				unofficialPluginRepos: {} as Record<string, string>,
+				unofficialPluginZipMode: {} as Record<string, boolean>,
+				installed: {},
+				commPlugins: {
+					'quick-plugin-switcher': {
+						id: 'quick-plugin-switcher',
+						name: 'Quick Plugin Switcher',
+						repo: 'owner/self',
+						groupCommInfo: { groupIndices: [1] }
+					}
+				}
+			}
+		};
+		const groupInstallModal = {
+			modalKind: 'community' as const,
+			app: groupInstallApp,
+			plugin: groupInstallPlugin,
+			searchInit: false,
+			cancelPendingCommunityWork(): void {},
+			async onOpen(): Promise<void> {}
+		};
+		testGlobals.__qpsTestRequestUrl = async ({ url }) => {
+			requested.push(url);
+			return { status: 200, json: {} };
+		};
+		testGlobals.__qpsTestNotices = [];
+		await groups.installAllPluginsInGroup(groupInstallModal, ['quick-plugin-switcher']);
+		assert.deepEqual(requested, [], 'the self plugin must not trigger a manifest request');
+		assert.ok(
+			testGlobals.__qpsTestNotices.some((n) => n.includes('Installed 0 plugin(s)')),
+			'the batch reports nothing installed for the self entry'
+		);
+	}
+
+	// 6d. GitHub "install from repository" stops right after reading a self manifest.id.
+	{
+		const requested: string[] = [];
+		testGlobals.__qpsTestRequestUrl = async ({ url }) => {
+			requested.push(url);
+			return {
+				status: 200,
+				json: {
+					id: 'quick-plugin-switcher',
+					name: 'Quick Plugin Switcher',
+					author: 'a',
+					version: '2.0.0',
+					minAppVersion: '1.0.0',
+					description: 'd'
+				}
+			};
+		};
+		const addPlugin = {
+			manifest: { id: 'quick-plugin-switcher' },
+			isUnloading: () => false,
+			trackModal: () => true,
+			untrackModal: () => {},
+			settings: {
+				unofficialPluginRepos: {} as Record<string, string>,
+				unofficialPluginZipMode: {} as Record<string, boolean>,
+				commPlugins: {} as Record<string, unknown>,
+				installed: {} as Record<string, unknown>,
+				repositoryHistory: []
+			},
+			saveSettings: async () => {},
+			installedUpdate: async () => {}
+		};
+		const addApp = {
+			vault: { adapter: createAdapter() },
+			plugins: {
+				getPluginFolder: () => '.obsidian/plugins',
+				manifests: {} as Record<string, Record<string, unknown>>,
+				async installPlugin(): Promise<void> {
+					throw new Error('installPlugin must not run for the self plugin');
+				}
+			}
+		};
+		testGlobals.__qpsTestNotices = [];
+		const addModal = new secondaryModals.AddGitHubPluginModal(addApp, addPlugin);
+		await addModal.installFromRepository('owner/self', '', '', true);
+		assert.deepEqual(requested, ['https://raw.githubusercontent.com/owner/self/HEAD/manifest.json']);
+		assert.equal(addPlugin.settings.unofficialPluginRepos['quick-plugin-switcher'], undefined);
+		assert.ok(
+			testGlobals.__qpsTestNotices.some((n) => n.includes('does not install over itself'))
+		);
+	}
+
+	// 6e. ConfigureGitHubRepoModal refuses QPS before any request/save, including stale callbacks,
+	// while another plugin still verifies and keeps the HEAD-404 release fallback.
+	{
+		const makeRepoPlugin = (selfId: string) => {
+			const writes: string[] = [];
+			return {
+				writes,
+				plugin: {
+					manifest: { id: selfId },
+					isUnloading: () => false,
+					trackModal: () => true,
+					untrackModal: () => {},
+					settings: {
+						unofficialPluginRepos: {} as Record<string, string>,
+						unofficialPluginZipMode: {} as Record<string, boolean>,
+						commPlugins: {} as Record<string, unknown>,
+						installed: {} as Record<string, unknown>,
+						repositoryHistory: []
+					},
+					async saveSettings(): Promise<void> {
+						writes.push('save');
+					},
+					async installedUpdate(): Promise<void> {}
+				}
+			};
+		};
+		const repoApp = {
+			vault: { adapter: createAdapter() },
+			plugins: {
+				getPluginFolder: () => '.obsidian/plugins',
+				manifests: {} as Record<string, Record<string, unknown>>
+			}
+		};
+		// HEAD manifest is missing, but the latest release resolves: this is the exact path the
+		// reviewer reproduced as three self requests plus one settings save.
+		const installRequests = (requested: string[]): void => {
+			testGlobals.__qpsTestRequestUrl = async ({ url }) => {
+				requested.push(url);
+				if (url.endsWith('/HEAD/manifest.json')) {
+					return { status: 404, json: {} };
+				}
+				if (url.endsWith('/releases/latest')) {
+					return { status: 200, json: { tag_name: '2.0.0', draft: false, prerelease: false, assets: [] } };
+				}
+				if (url.includes('/2.0.0/manifest.json')) {
+					return { status: 200, json: { id: 'self-plugin', name: 'Self', author: 'a', version: '2.0.0', minAppVersion: '1.0.0', description: 'd' } };
+				}
+				return { status: 404, json: {} };
+			};
+		};
+		const openButtons = (modal: { onOpen: () => void }): MockButtonRecord[] => {
+			testGlobals.__qpsTestModalState.buttons = [];
+			testGlobals.__qpsTestModalState.textInputs = [];
+			modal.onOpen();
+			return testGlobals.__qpsTestModalState.buttons;
+		};
+		const fillRepository = (repository: string): void => {
+			for (const input of testGlobals.__qpsTestModalState.textInputs) {
+				input.onChange?.(repository);
+			}
+		};
+		const clickButton = async (buttons: MockButtonRecord[], text: string): Promise<void> => {
+			const button = buttons.find(
+				(record) => (record as unknown as { text?: string }).text === text
+			);
+			assert.ok(
+				button,
+				`missing button: ${text}; found ${JSON.stringify(buttons.map((record) => (record as unknown as { text?: string }).text))}`
+			);
+			await button.click?.();
+		};
+
+		for (const [alias, runningId] of [
+			['quick-plugin-switcher', 'quick-plugin-switcher'],
+			['renamed-qps', 'renamed-qps']
+		] as const) {
+			const harness = makeRepoPlugin(runningId);
+			const selfItem = {
+				id: alias,
+				name: 'Quick Plugin Switcher',
+				version: '1.0.0',
+				enabled: true,
+				groupInfo: { hidden: false, groupIndices: [], groupWasEnabled: false },
+				delayed: false,
+				time: 0,
+				toUpdate: true
+			};
+			harness.plugin.settings.installed[alias] = selfItem;
+			harness.plugin.settings.unofficialPluginRepos[alias] = 'owner/self';
+			const requested: string[] = [];
+			installRequests(requested);
+			testGlobals.__qpsTestNotices = [];
+			const modal = new secondaryModals.ConfigureGitHubRepoModal(
+				repoApp,
+				harness.plugin,
+				selfItem
+			);
+			modal.onOpen();
+			assert.deepEqual(requested, [], 'opening the modal must not issue a request');
+			assert.equal(
+				testGlobals.__qpsTestNotices.some((n) => n.includes('does not configure updates for itself')),
+				true
+			);
+			assert.deepEqual(harness.writes, []);
+			assert.equal(selfItem.toUpdate, true, 'the self flag must stay untouched');
+		}
+
+		// Stale callback: the modal opens for a normal plugin, then the running id becomes that id.
+		{
+			const harness = makeRepoPlugin('quick-plugin-switcher');
+			const normalItem = {
+				id: 'target-plugin',
+				name: 'Target Plugin',
+				version: '1.0.0',
+				enabled: true,
+				groupInfo: { hidden: false, groupIndices: [], groupWasEnabled: false },
+				delayed: false,
+				time: 0,
+				toUpdate: true
+			};
+			harness.plugin.settings.installed['target-plugin'] = normalItem;
+			const requested: string[] = [];
+			installRequests(requested);
+			testGlobals.__qpsTestNotices = [];
+			const modal = new secondaryModals.ConfigureGitHubRepoModal(
+				repoApp,
+				harness.plugin,
+				normalItem
+			);
+			modal.onOpen();
+			assert.deepEqual(requested, [], 'a normal plugin modal opens without requests');
+			const buttons = openButtons(modal);
+			// The running instance now reports the same id: the already-open callback must refuse.
+			harness.plugin.manifest = { id: 'target-plugin' };
+			fillRepository('owner/target-plugin');
+			await clickButton(buttons, 'Save & verify');
+			assert.deepEqual(requested, [], 'the stale callback must not verify a self entry');
+			assert.deepEqual(harness.writes, [], 'the stale callback must not save settings');
+			assert.equal(harness.plugin.settings.unofficialPluginRepos['target-plugin'], undefined);
+		}
+
+		// Positive control: another plugin verifies and falls back to the release manifest.
+		{
+			const harness = makeRepoPlugin('quick-plugin-switcher');
+			const otherItem = {
+				id: 'other-plugin',
+				name: 'Other Plugin',
+				version: '1.0.0',
+				enabled: true,
+				groupInfo: { hidden: false, groupIndices: [], groupWasEnabled: false },
+				delayed: false,
+				time: 0,
+				toUpdate: true
+			};
+			harness.plugin.settings.installed['other-plugin'] = otherItem;
+			const requested: string[] = [];
+			testGlobals.__qpsTestRequestUrl = async ({ url }) => {
+				requested.push(url);
+				if (url.endsWith('/HEAD/manifest.json')) {
+					return { status: 404, json: {} };
+				}
+				if (url.endsWith('/releases/latest')) {
+					return { status: 200, json: { tag_name: '2.0.0', draft: false, prerelease: false, assets: [] } };
+				}
+				if (url.includes('/2.0.0/manifest.json')) {
+					return { status: 200, json: { id: 'other-plugin', name: 'Other Plugin', author: 'a', version: '2.0.0', minAppVersion: '1.0.0', description: 'd' } };
+				}
+				return { status: 404, json: {} };
+			};
+			testGlobals.__qpsTestNotices = [];
+			const modal = new secondaryModals.ConfigureGitHubRepoModal(
+				repoApp,
+				harness.plugin,
+				otherItem
+			);
+			modal.onOpen();
+			const buttons = openButtons(modal);
+			fillRepository('owner/other-plugin');
+			await clickButton(buttons, 'Save & verify');
+			assert.ok(
+				requested.some((url) => url.includes('/releases/latest')),
+				`the HEAD-404 release fallback must keep working for other plugins; got ${JSON.stringify(requested)}`
+			);
+			assert.equal(
+				harness.plugin.settings.unofficialPluginRepos['other-plugin'],
+				'owner/other-plugin'
+			);
+			assert.deepEqual(harness.writes, ['save']);
+		}
+	}
+
 	// 7. togglePlugin records Obsidian's real state, also when the operation fails
 	{
 		const loaded = new Set<string>();
@@ -895,6 +1306,8 @@ try {
 			plugin: {
 				settings: { installed: { 'toggle-me': toggled } },
 				isUnloading: () => false,
+				trackModal: () => true,
+				untrackModal: () => {},
 				cancelDelayedPluginEnable(): void {},
 				getLength(): void {},
 				async saveSettings(): Promise<void> {
@@ -954,6 +1367,8 @@ try {
 			const owner = {
 				settings: { installed: { 'temporary-me': item } },
 				isUnloading: () => false,
+				trackModal: () => true,
+				untrackModal: () => {},
 				cancelDelayedPluginEnable(): void {},
 				getLength(): void {},
 				async saveSettings(): Promise<void> {

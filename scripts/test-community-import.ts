@@ -19,6 +19,8 @@ export class Notice { constructor(message) { globalThis.__communityImport.notice
 export class Plugin { constructor(app, manifest) { this.app = app; this.manifest = manifest; } }
 export class PluginSettingTab {}
 export class Modal {}
+export class FileSystemAdapter { constructor(base) { this.base = base; } getBasePath() { return this.base; } }
+export class SuggestModal {}
 export class AbstractInputSuggest {}
 export class Component {}
 export class Scope {}
@@ -40,6 +42,7 @@ export const requestUrl = () => { throw new Error('Unexpected host network reque
 await build({
 	stdin: {
 		contents: `export { default as QuickPluginSwitcher } from './src/main.ts';
+export { FileSystemAdapter } from 'obsidian';
 export { installFromList, installPluginFromOtherVault } from './src/community_sync.ts';`,
 		resolveDir: process.cwd()
 	},
@@ -84,6 +87,8 @@ function fixture(kind: ImportKind) {
 	const vaultDir = path.join('fixture', 'other-vault');
 	const pluginsDir = path.join(vaultDir, '.obsidian', 'plugins');
 	const mockFs = {
+		realpathSync: (file: string): string => path.resolve(file),
+		statSync: (file: string) => ({ isDirectory: () => valid && file === pluginsDir }),
 		existsSync(file: string): boolean {
 			return valid && [path.join(vaultDir, '.obsidian'), pluginsDir,
 				...['official', 'unknown'].flatMap(id => ['manifest.json', 'main.js'].map(name => path.join(pluginsDir, id, name)))].includes(file);
@@ -95,14 +100,14 @@ function fixture(kind: ImportKind) {
 		}
 	};
 	(globalThis as unknown as { window: unknown }).window = {
-		electron: { remote: { dialog: { showOpenDialogSync: (options: { properties: string[] }) => selected ? [options.properties.includes('openDirectory') ? vaultDir : listFile] : undefined } } },
+		electron: { remote: { dialog: { showOpenDialogSync: (options: { properties: string[]; defaultPath?: string }) => selected ? [options.properties.includes('openDirectory') ? options.defaultPath ?? vaultDir : listFile] : undefined } } },
 		require(name: string) {
 			if (name === 'fs') return mockFs;
 			if (name === 'path') return path;
 			throw new Error(`Unexpected module ${name}`);
 		}
 	};
-	const app = { vault: { getName: () => 'current-vault' } };
+	const app = { vault: { getName: () => 'current-vault', configDir: '.obsidian', adapter: new api.FileSystemAdapter(path.join('fixture', 'current-vault')) } };
 	const plugin = new api.QuickPluginSwitcher(app, { id: 'quick-plugin-switcher' });
 	plugin.settings = { plugins: [], commPlugins: {}, lastFetchExe: 0 };
 	plugin.ensureCatalog = async () => { cacheLoads++; await cacheTask(); };

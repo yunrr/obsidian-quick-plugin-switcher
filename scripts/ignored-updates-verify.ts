@@ -58,6 +58,8 @@ export class Plugin {
 }
 export class PluginSettingTab { constructor(app, plugin) { this.app = app; this.plugin = plugin; this.containerEl = {}; } }
 export class Modal {}
+export class FileSystemAdapter {}
+export class SuggestModal {}
 export class TextComponent {}
 export class DropdownComponent {}
 export class ToggleComponent {}
@@ -79,8 +81,9 @@ await build({
 		contents: `export { default as QuickPluginSwitcher } from './src/main.ts';
 export * from './src/plugin_updates.ts';
 export { contextMenuQPS } from './src/context_menus.ts';
+export { handleClick } from './src/modal_components.ts';
 export { QPSSettingTab } from './src/settings.ts';
-export { uninstallPluginAndClearSource, withPluginOperation } from './src/modal_utils.ts';`,
+export { isUnofficialPlugin, uninstallPluginAndClearSource, withPluginOperation } from './src/modal_utils.ts';`,
 		resolveDir: process.cwd()
 	},
 	outfile, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent',
@@ -130,7 +133,7 @@ async function fixture() {
 		commands: { commands: {} },
 		setting: { openTabById: () => null },
 		plugins: {
-			manifests: { official: manifest('official'), unofficial: manifest('unofficial') } as Record<string, ReturnType<typeof manifest>>,
+			manifests: { official: manifest('official'), unofficial: manifest('unofficial'), 'quick-plugin-switcher': manifest('quick-plugin-switcher') } as Record<string, ReturnType<typeof manifest>>,
 			getPlugin: () => null,
 			getPluginFolder: () => 'plugins',
 			uninstallPlugin: async (id: string) => { delete app.plugins.manifests[id]; },
@@ -291,6 +294,31 @@ await test('context menu persists ignore, clears detached/current flags and disa
 	assert.equal(state.menu.items.find((entry) => entry.title === 'Update plugin')?.disabled, true);
 });
 
+await test('mobile row dots route to ignore and persist through Obsidian saveData without Node APIs', async () => {
+	const f = await fixture();
+	assert.equal(f.app.isMobile, true);
+	f.plugin.settings.ignoredUpdates = [];
+	const host = globalThis as unknown as { window?: unknown };
+	const previousWindow = host.window;
+	let nodeCalls = 0;
+	host.window = { require: () => { nodeCalls++; throw new Error('Node APIs unavailable on mobile'); } };
+	try {
+		const row = { getAttribute: (name: string) => name === 'data-plugin-id' ? 'official' : null };
+		const dots = { classList: { contains: (name: string) => name === 'button-container' }, parentElement: row };
+		await api.handleClick({ target: { closest: () => dots } }, f.modal);
+		const ignore = state.menu.items.find((entry) => entry.title === 'Ignore updates');
+		assert.ok(ignore, 'mobile row dots must expose the real ignore action');
+		await ignore.click();
+		assert.deepEqual(f.plugin.savedData.ignoredUpdates, [{ id: 'official', name: 'official' }]);
+		await f.plugin.loadSettings();
+		assert.deepEqual(f.plugin.settings.ignoredUpdates, [{ id: 'official', name: 'official' }]);
+		assert.equal(nodeCalls, 0);
+	} finally {
+		if (previousWindow === undefined) delete host.window;
+		else host.window = previousWindow;
+	}
+});
+
 await test('settings sort uninstalled saved names and removal persists, allowing both installers again', async () => {
 	const f = await fixture();
 	const tab = new api.QPSSettingTab(f.app, f.plugin);
@@ -381,7 +409,7 @@ async function zipFixture(id: string) {
 	return { app, plugin, modal, item, enabled, calls, files, folder, disabled, resumeDisable, snapshot, originalFiles };
 }
 
-for (const id of ['unofficial', 'quick-plugin-switcher']) {
+for (const id of ['unofficial']) {
 	await test(`${id} ZIP: ignore while disable is paused cancels all writes and restores enabled state`, async () => {
 		const f = await zipFixture(id);
 		const update = api.updateUnofficialPlugin(f.modal, f.item, true);
@@ -399,8 +427,8 @@ for (const id of ['unofficial', 'quick-plugin-switcher']) {
 		assert.equal(f.plugin.settings.installed[id].toUpdate, false);
 		assert.equal(f.enabled.has(id), true);
 		assert.equal(f.calls.reopened, 1);
-		assert.equal(f.calls.disableAndSave, id === 'quick-plugin-switcher' ? 0 : 1);
-		assert.equal(f.calls.enableAndSave, id === 'quick-plugin-switcher' ? 0 : 1);
+		assert.equal(f.calls.disableAndSave, 1);
+		assert.equal(f.calls.enableAndSave, 1);
 	});
 	await test(`${id} ZIP: normal update still extracts the release and restores enabled state`, async () => {
 		const f = await zipFixture(id);
@@ -415,8 +443,189 @@ for (const id of ['unofficial', 'quick-plugin-switcher']) {
 		assert.equal(f.item.toUpdate, false);
 		assert.equal(f.plugin.settings.installed[id].toUpdate, false);
 		assert.equal(f.calls.reopened, 1);
-		assert.equal(f.calls.disableAndSave, id === 'quick-plugin-switcher' ? 0 : 1);
+		assert.equal(f.calls.disableAndSave, 1);
 	});
 }
+
+// QPS never updates itself, in either scan, either direct installer, or ZIP mode.
+const selfInstalled = () => ({
+	...manifest('quick-plugin-switcher', '1.0.0'),
+	enabled: true,
+	groupInfo: { hidden: false, groupIndices: [], groupWasEnabled: false },
+	delayed: false,
+	time: 0,
+	toUpdate: true
+});
+await test('self is excluded from both scans, both pending counts and the add banner', async () => {
+	const f = await fixture();
+	const selfId = 'quick-plugin-switcher';
+	// The fixture's default ignore list would hide the other plugins from both scans.
+	f.plugin.settings.ignoredUpdates = [];
+	f.plugin.settings.installed[selfId] = selfInstalled();
+	// Stage 1: make the self entry a real official plugin with a resolvable repo, so the
+	// official scan would request it if the self exclusion were missing.
+	f.plugin.settings.plugins = ['official', selfId];
+	f.plugin.settings.commPlugins[selfId] = {
+		...manifest(selfId),
+		repo: 'fixture/self-official',
+		groupCommInfo: { hidden: false, groupIndices: [] },
+		downloads: 0,
+		updated: 0,
+		hasNote: false
+	};
+	assert.equal(f.plugin.settings.unofficialPluginRepos[selfId], undefined);
+	assert.equal(
+		api.isUnofficialPlugin(f.app, f.plugin.settings.installed[selfId], f.plugin.settings),
+		false,
+		'the self entry must be classified as official for this stage to be meaningful'
+	);
+	await f.action('Search for official plugin updates').click();
+	assert.ok(
+		f.requests.some((url) => url.includes('fixture/official')),
+		'the official scan must still check other official plugins'
+	);
+	assert.equal(
+		f.requests.some((url) => url.includes('self-official')),
+		false,
+		'the official scan must not request the self entry'
+	);
+	assert.equal(f.plugin.settings.installed[selfId].toUpdate, false);
+
+	// Stage 2: reclassify it as unofficial (dropped from the catalog, different repo) and
+	// check the unofficial scan instead.
+	f.plugin.settings.plugins = ['official'];
+	f.plugin.settings.unofficialPluginRepos[selfId] = 'fixture/self-unofficial';
+	assert.equal(
+		api.isUnofficialPlugin(f.app, f.plugin.settings.installed[selfId], f.plugin.settings),
+		true,
+		'the self entry must be classified as unofficial for this stage to be meaningful'
+	);
+	await f.action('Search for unofficial plugin updates').click();
+	assert.ok(
+		f.requests.some((url) => url.includes('fixture/unofficial')),
+		'the unofficial scan must still check other unofficial plugins'
+	);
+	assert.equal(
+		f.requests.some(
+			(url) => url.includes('self-unofficial') || url.includes('self-official')
+		),
+		false,
+		'the unofficial scan must not request the self entry'
+	);
+	assert.equal(f.plugin.settings.installed[selfId].toUpdate, false);
+
+	for (const kind of ['official', 'unofficial']) {
+		f.plugin.settings.installed[selfId].toUpdate = true;
+		// Only the one other plugin found by that scan may count; the self flag is cleared.
+		const apply = f.action(`Apply ${kind} plugin updates`);
+		assert.ok(apply.title.endsWith('(1)'), `${kind} pending count must exclude the self entry`);
+		assert.equal(f.plugin.settings.installed[selfId].toUpdate, false);
+	}
+});
+
+await test('self never offers a GitHub repository update source in the context menu', async () => {
+	const f = await fixture();
+	const selfId = 'quick-plugin-switcher';
+	f.plugin.settings.ignoredUpdates = [];
+	// The self entry is explicitly unofficial and not a dev plugin, so the only reason it must
+	// lose the entry is the self guard itself.
+	f.plugin.settings.plugins = ['official'];
+	f.plugin.settings.installed[selfId] = selfInstalled();
+	f.plugin.settings.installed[selfId].dir = '';
+	f.plugin.settings.unofficialPluginRepos[selfId] = 'fixture/self-unofficial';
+	assert.equal(
+		api.isUnofficialPlugin(f.app, f.plugin.settings.installed[selfId], f.plugin.settings),
+		true,
+		'the self entry must be classified as unofficial for this check to be meaningful'
+	);
+	await api.contextMenuQPS({}, f.modal, f.plugin.settings.installed[selfId]);
+	assert.equal(
+		state.menu.items.some(
+			(entry) =>
+				entry.title === 'Set GitHub repository' || entry.title === 'Edit GitHub repository'
+		),
+		false,
+		'the self entry must not offer an update-source configuration entry'
+	);
+	assert.equal(
+		state.menu.items.some((entry) => entry.title === 'Update plugin' && entry.disabled !== true),
+		false,
+		'the self entry must not offer a working update action'
+	);
+
+	// Another unofficial plugin keeps the entry.
+	f.plugin.settings.unofficialPluginRepos.unofficial = 'fixture/unofficial';
+	const otherItem = f.plugin.settings.installed.unofficial;
+	assert.equal(
+		api.isUnofficialPlugin(f.app, otherItem, f.plugin.settings),
+		true,
+		'the other plugin must be unofficial as well'
+	);
+	await api.contextMenuQPS({}, f.modal, otherItem);
+	assert.equal(
+		state.menu.items.some((entry) => entry.title === 'Edit GitHub repository'),
+		true,
+		'the update-source entry must stay available for other plugins'
+	);
+});
+
+await test('self update requests are rejected before the lock, with stale flags cleared', async () => {
+	const f = await fixture();
+	f.plugin.settings.ignoredUpdates = [];
+	const selfItem = { ...manifest('quick-plugin-switcher', '1.0.0'), toUpdate: true };
+	f.plugin.settings.installed['quick-plugin-switcher'] = { ...selfItem };
+	f.plugin.settings.unofficialPluginRepos['quick-plugin-switcher'] = 'fixture/self';
+	// ZIP mode must not open a second path into a self install.
+	f.plugin.settings.unofficialPluginZipMode['quick-plugin-switcher'] = true;
+	await api.updatePlugin(f.modal, selfItem, f.plugin.settings.commPlugins);
+	await api.updateUnofficialPlugin(f.modal, selfItem, true);
+	assert.equal(selfItem.toUpdate, false);
+	assert.equal(f.plugin.settings.installed['quick-plugin-switcher'].toUpdate, false);
+	assert.equal(f.requests.length, 0);
+	assert.equal(f.installs.length, 0);
+});
+
+await test('self update is rejected inside the operation lock when the running id changes', async () => {
+	const f = await fixture();
+	f.plugin.settings.ignoredUpdates = [];
+	// The item is queued under an alias that does not look like QPS yet, so both public
+	// entry points really enter the operation queue instead of returning pre-lock.
+	const alias = 'renamed-qps';
+	const aliasItem = { ...manifest(alias, '1.0.0'), toUpdate: true };
+	f.plugin.settings.installed[alias] = { ...aliasItem };
+	f.plugin.settings.unofficialPluginRepos[alias] = 'fixture/renamed-qps';
+	let release!: () => void;
+	const held = api.withPluginOperation(alias, () => new Promise<void>((resolve) => { release = resolve; }));
+	await Promise.resolve();
+	const queuedOfficial = api.updatePlugin(f.modal, aliasItem, f.plugin.settings.commPlugins);
+	const queuedUnofficial = api.updateUnofficialPlugin(f.modal, aliasItem, true);
+	let settled = 0;
+	void queuedOfficial.then(() => settled++);
+	void queuedUnofficial.then(() => settled++);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(settled, 0, 'both calls must still be waiting on the held operation lock');
+	// Only once the running instance reports the alias must the in-lock recheck reject it.
+	f.plugin.manifest.id = alias;
+	release();
+	await Promise.all([held, queuedOfficial, queuedUnofficial]);
+	assert.equal(f.requests.length, 0);
+	assert.equal(f.installs.length, 0);
+	assert.equal(aliasItem.toUpdate, false);
+	assert.equal(f.plugin.settings.installed[alias].toUpdate, false);
+});
+
+await test('self context menu disables update and suppresses a stale pending update entry', async () => {
+	const f = await fixture();
+	f.plugin.settings.ignoredUpdates = [];
+	const selfItem = selfInstalled();
+	f.plugin.settings.installed['quick-plugin-switcher'] = { ...selfItem };
+	await api.contextMenuQPS({}, f.modal, selfItem);
+	assert.equal(state.menu.items.find((entry) => entry.title === 'Update plugin')?.disabled, true);
+	assert.equal(state.menu.items.some((entry) => entry.title === 'Cancel pending update'), false);
+	// The official row keeps its update affordance.
+	const otherItem = { ...f.plugin.settings.installed.official, toUpdate: true };
+	await api.contextMenuQPS({}, f.modal, otherItem);
+	assert.equal(state.menu.items.find((entry) => entry.title === 'Update plugin')?.disabled, false);
+});
 
 console.log(`Ignored updates verification passed: ${passed} tests.`);
